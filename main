@@ -4613,6 +4613,106 @@ emit_multisite_subdir_rewrites() {
 EOM
 }
 
+# --- PHP startups per FrankenPHP process ---------------------------------
+# A Caddy reload that changes the config makes FrankenPHP run PHP module
+# startup again inside the same process. APCu keeps its serializer registry
+# in a fixed 16-slot static array that every startup appends to and nothing
+# clears, one entry per serializer (the static build registers six: php,
+# brotli, igbinary, lz4, msgpack, zstd). The third startup fills the array
+# with no NULL left to end it, and APCu's section of phpinfo() then walks off
+# the end and segfaults the whole server: a plugin's diagnostics page or a
+# Duplicator cron run is enough (found 2026-11-22 from a core dump, and
+# reproduced: phpinfo() is fine after two startups and fatal after three).
+# Until APCu or FrankenPHP fixes it, regenerate_caddyfile counts the startups
+# of the running process and restarts it instead of reloading once another
+# startup would fill the array. A reload of an unchanged config is skipped by
+# Caddy ("config is unchanged") and runs no startup, so it is not counted.
+
+# How many PHP startups the installed FrankenPHP survives: 15 / serializers
+# (one slot must stay NULL), 0 when APCu is not loaded at all. APCu reports
+# its serializers only when enabled, so the probe enables it for the CLI
+# through an extra scan dir (the leading ":" keeps the build's own conf.d).
+# Cached per binary; a failed probe assumes the static build's six.
+cove_php_startup_limit() {
+    local bin key cache="$COVE_DIR/cache/php-startup-limit" scan out n
+    bin=$(command -v "$CADDY_CMD" 2>/dev/null) || { echo 0; return 0; }
+    key="$bin $(stat -c '%s %Y' "$bin" 2>/dev/null || stat -f '%z %m' "$bin" 2>/dev/null)"
+    if [ -f "$cache" ] && [ "$(sed -n 1p "$cache")" = "$key" ]; then
+        sed -n 2p "$cache"
+        return 0
+    fi
+    scan=$(mktemp -d "${TMPDIR:-/tmp}/cove-apcu.XXXXXX") || { echo 2; return 0; }
+    echo 'apc.enable_cli=1' > "$scan/apcu.ini"
+    out=$(PHP_INI_SCAN_DIR=":$scan" "$CADDY_CMD" php-cli -r '
+        if (!extension_loaded("apcu")) { echo "none"; exit; }
+        ob_start(); phpinfo(INFO_MODULES); $info = ob_get_clean();
+        echo preg_match("/^Serialization Support => (.+)$/m", $info, $m) ? $m[1] : "unknown";' 2>/dev/null)
+    rm -rf "$scan"
+    case "$out" in
+        none) n=0 ;;
+        ""|unknown|Disabled|Broken) echo 2; return 0 ;;
+        *) n=$(printf '%s\n' "$out" | tr ',' '\n' | grep -c '[^ ]') ;;
+    esac
+    if [ "$n" -gt 0 ]; then
+        n=$((15 / n))
+        [ "$n" -lt 1 ] && n=1
+    fi
+    mkdir -p "$COVE_DIR/cache"
+    printf '%s\n%s\n' "$key" "$n" > "$cache"
+    echo "$n"
+}
+
+# PHP startups the running FrankenPHP has had: what the last counted reload
+# recorded for this pid, else 1 (a process Cove has not reloaded yet).
+cove_php_startups() {
+    local pid state count
+    pid=$(cat "$COVE_DIR/caddy.pid" 2>/dev/null)
+    state=$(cat "$COVE_DIR/.php-startups" 2>/dev/null)
+    count=${state##* }
+    if [ -n "$pid" ] && [ "${state%% *}" = "$pid" ] && [[ "$count" =~ ^[0-9]+$ ]]; then
+        echo "$((10#$count))"
+    else
+        echo 1
+    fi
+}
+
+cove_php_startups_record() {
+    local pid
+    pid=$(cat "$COVE_DIR/caddy.pid" 2>/dev/null)
+    [ -n "$pid" ] && echo "$pid $1" > "$COVE_DIR/.php-startups"
+}
+
+# Restart FrankenPHP the way the watchdog's nightly restart does: SIGKILL,
+# and the service manager (systemd Restart=on-failure, launchd KeepAlive)
+# starts a fresh process on the Caddyfile already on disk. Needs no sudo, so
+# it also works from the dashboard's background reloads. Without a service
+# manager behind it, fall back to start_caddy_service. Waits up to 60 s for
+# the admin port (a box with 200+ sites takes ~45 s to come up).
+cove_respawn_caddy() {
+    local pid managed=0 term_trap rc=1
+    pid=$(cat "$COVE_DIR/caddy.pid" 2>/dev/null)
+    if [ "$OS" == "macos" ]; then
+        launchctl list com.cove.caddy &>/dev/null && managed=1
+    elif systemctl cat cove.service &>/dev/null; then
+        managed=1
+    fi
+    # A reload the dashboard started runs inside the server's own service, so
+    # the service manager SIGTERMs this script too while it clears the old
+    # process. Exit at once (cove_reload's EXIT trap drops the lock): carrying
+    # on held systemd's restart for its 5 s stop timeout.
+    term_trap=$(trap -p TERM)
+    trap 'exit 143' TERM
+    if [ "$managed" -eq 1 ] && [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+        kill -KILL "$pid" 2>/dev/null || { eval "${term_trap:-trap - TERM}"; return 1; }
+        for _ in $(seq 1 30); do kill -0 "$pid" 2>/dev/null || break; sleep 0.2; done
+    else
+        start_caddy_service
+    fi
+    for _ in $(seq 1 200); do is_caddy_running && { rc=0; break; }; sleep 0.3; done
+    eval "${term_trap:-trap - TERM}"
+    return "$rc"
+}
+
 regenerate_caddyfile() {
     echo "🔄 Regenerating Caddyfile..."
     if ! command -v mailpit &> /dev/null; then
@@ -5122,10 +5222,41 @@ EOM
     # With hundreds of sites the Caddyfile adapt takes a few seconds — racing
     # the exit against a subsequent curl produced TLS internal errors.
     if is_caddy_running; then
+        # Count PHP startups (see cove_php_startup_limit): a changed config
+        # is one more startup, and the one that would fill APCu's serializer
+        # array becomes a restart instead.
+        local php_changed=1 php_startups php_limit php_respawn=0
+        [ -f "$caddyfile_prev" ] && cmp -s "$caddyfile_prev" "$CADDYFILE_PATH" && php_changed=0
+        php_startups=$(cove_php_startups)
+        php_limit=$(cove_php_startup_limit)
+        if [ "$php_changed" -eq 1 ] && [ "$php_limit" -gt 0 ] && [ "$php_startups" -ge "$php_limit" ]; then
+            php_respawn=1
+        fi
+        if [ "$php_respawn" -eq 1 ]; then
+            # A restart reads the file itself, so a file FrankenPHP cannot
+            # adapt would take every site down: check it first, and on a
+            # rejection keep the running config exactly like a refused reload.
+            if ! "$CADDY_CMD" adapt --config "$CADDYFILE_PATH" --adapter caddyfile > /dev/null 2> "$LOGS_DIR/caddy-reload.log"; then
+                gum style --foreground red "❌ The new Caddyfile was not applied: $(grep -o '"msg":"[^"]*"' "$LOGS_DIR/caddy-reload.log" | head -1 | sed 's/^"msg":"//; s/"$//')"
+                if [ -f "$caddyfile_prev" ]; then
+                    mv -f "$CADDYFILE_PATH" "$CADDYFILE_PATH.rejected"
+                    mv -f "$caddyfile_prev" "$CADDYFILE_PATH"
+                    echo "   Sites keep running on the previous configuration. The rejected file is $CADDYFILE_PATH.rejected."
+                fi
+                return 1
+            fi
+            echo "♻️  Restarting FrankenPHP instead of reloading: this process has had $php_startups PHP startups, and one more would overflow APCu's serializer table (a crash on the next phpinfo())."
+            if ! cove_respawn_caddy; then
+                gum style --foreground red "❌ Caddy failed to restart. See $LOGS_DIR/caddy-process.log for details."
+                return 1
+            fi
+            rm -f "$caddyfile_prev"
+            echo "✅ Caddy restarted."
         # Reload talks to the admin API on localhost:2019 and doesn't need
         # root. Dropping sudo here keeps the caller (incl. the dashboard's
         # shell_exec) running as the invoking user.
-        if "$CADDY_CMD" reload --config "$CADDYFILE_PATH" --address localhost:2019 &> "$LOGS_DIR/caddy-reload.log"; then
+        elif "$CADDY_CMD" reload --config "$CADDYFILE_PATH" --address localhost:2019 &> "$LOGS_DIR/caddy-reload.log"; then
+            [ "$php_changed" -eq 1 ] && cove_php_startups_record "$((php_startups + 1))"
             rm -f "$caddyfile_prev"
             echo "✅ Caddy configuration reloaded."
             # A changed config re-runs PHP module startup, and the parallel
