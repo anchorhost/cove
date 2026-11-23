@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+
+### 🔒 Security & Bug Fixes
+
+* **FrankenPHP no longer crashes on `phpinfo()` after a few reloads:** every reload that changes the config makes FrankenPHP start PHP again inside the same process, and each start registers APCu's serializers once more (six in the static build: php, brotli, igbinary, lz4, msgpack and zstd) in a fixed table of 16 that nothing ever clears. After the third start the table is full with nothing to mark its end, and the next call to `phpinfo()` (a plugin's diagnostics page, or a backup plugin's cron run) read past it and took every site down with a segfault. Cove now counts the starts of the running server and, when one more would fill the table, restarts it instead of reloading, after checking that the new Caddyfile adapts. The restart works like the watchdog's nightly one, so it needs no password and also happens for reloads the dashboard starts. A reload that changes nothing isn't counted, a FrankenPHP without APCu is never restarted, and the limit comes from the installed binary's own serializer list. On a large install the restart takes as long as a cold start.
+
 ## [2.6] - 2026-11-19
 
 Cove gets Xdebug. `cove xdebug <site> on` moves one site onto its own php-fpm with Xdebug loaded, on macOS and Linux, so you can step through that site's code while every other site stays on FrankenPHP. Cove now installs on Arch Linux and its derivatives, starts itself at login on macOS, and its mail view previews messages in light and dark and loads images when you ask. On Linux, sites find MariaDB's socket wherever the distribution puts it, and `cove enable` no longer reports a slow start as a failure.
