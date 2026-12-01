@@ -199,7 +199,7 @@ lane_a() {
             res "$c" install PASS
         else
             res "$c" install FAIL
-            for k in add_latest add_pinned add_plain add_from clone rename login login_rewrite import delete status health mailpit mail mcp laravel logrotate xdebug reboot xdebug_boot uninstall; do res "$c" "$k" SKIP; done
+            for k in add_latest add_pinned add_plain add_from clone rename login login_rewrite import pull delete status health mailpit mail mcp laravel logrotate xdebug reboot xdebug_boot uninstall; do res "$c" "$k" SKIP; done
             return
         fi
 
@@ -330,6 +330,58 @@ IMPORT
             res "$c" import PASS
         else
             res "$c" import FAIL
+        fi
+
+        # `cove pull` from another site on the same box, through an ssh that
+        # runs the command here: a whole pull, then --db-only (files kept,
+        # the database and URLs replaced) and --files-only (the database
+        # kept), and the refusals (both flags, a site that doesn't exist).
+        if cx "$c" bash -s <<'PULL'
+fail() { echo "pull: $*" >&2; exit 1; }
+d=$(mktemp -d); mkdir -p "$d/bin"
+cat > "$d/bin/ssh" <<'SSH'
+#!/bin/bash
+args=()
+while [ $# -gt 0 ]; do case "$1" in -o|-p|-i|-F|-l) shift 2 ;; -*) shift ;; *) args+=("$1"); shift ;; esac; done
+set -- "${args[@]}"; shift
+[ $# -eq 0 ] && exit 0
+exec bash -c "$*"
+SSH
+chmod +x "$d/bin/ssh"; export PATH="$d/bin:$PATH"
+src=/root/Cove/Sites/psrc.localhost; dst=/root/Cove/Sites/pdst.localhost
+cove add psrc --no-reload >/dev/null 2>&1 && cove add pdst --no-reload >/dev/null 2>&1 || fail "cove add"
+cove wp psrc option update blogname remote >/dev/null 2>&1 || fail "blogname"
+cove wp psrc post create --post_title=p --post_content='<a href="https://psrc.localhost/x/">x</a>' --post_status=publish >/dev/null 2>&1 || fail "post"
+echo r > "$src/public/wp-content/remote.txt"
+pull() { cove pull --ssh "u@remote" --path "$src/public" --site pdst --yes "$@" >/tmp/pull.log 2>&1 || fail "cove pull $*: $(tail -n 5 /tmp/pull.log)"; }
+q() { cove wp pdst "$@" 2>/dev/null; }
+pull
+[ "$(q option get blogname)" = remote ] || fail "full: blogname"
+[ -f "$dst/public/wp-content/remote.txt" ] || fail "full: files"
+q option get home | grep -Eqx 'https://pdst\.localhost(:[0-9]+)?' || fail "full: home"
+[ "$(q db query "SELECT COUNT(*) FROM wp_posts WHERE post_content LIKE '%psrc.localhost%'" --skip-column-names)" = 0 ] || fail "full: old URLs left"
+q option update blogname local >/dev/null; echo l > "$dst/public/wp-content/local.txt"
+pull --db-only
+[ "$(q option get blogname)" = remote ] || fail "db-only: database not replaced"
+[ -f "$dst/public/wp-content/local.txt" ] || fail "db-only: files were touched"
+q option get home | grep -Eqx 'https://pdst\.localhost(:[0-9]+)?' || fail "db-only: home"
+q option update blogname local >/dev/null
+pull --files-only
+[ "$(q option get blogname)" = local ] || fail "files-only: database was touched"
+[ ! -f "$dst/public/wp-content/local.txt" ] && [ -f "$dst/public/wp-content/remote.txt" ] || fail "files-only: files not replaced"
+grep -q "cove_pdst" "$dst/public/wp-config.php" || fail "files-only: wp-config.php not kept"
+if cove pull --ssh x --site pdst --db-only --files-only --yes >/dev/null 2>&1; then fail "both flags accepted"; fi
+if cove pull --ssh x --site pnew --db-only --yes >/dev/null 2>&1; then fail "--db-only into a new site accepted"; fi
+[ ! -e /root/Cove/Sites/pnew.localhost ] || fail "a refused pull made a site"
+ls -A "$src" | grep -qE '^\.cove-|\.zip$|\.tar\.gz$' && fail "the remote kept a backup: $(ls -A "$src")"
+for s in psrc pdst; do cove delete "$s" --force >/dev/null 2>&1 || fail "cove delete $s"; done
+rm -rf "$d"
+exit 0
+PULL
+        then
+            res "$c" pull PASS
+        else
+            res "$c" pull FAIL
         fi
 
         if cx "$c" cove delete alpha2 && ! cx "$c" test -d /root/Cove/Sites/alpha2.localhost; then
