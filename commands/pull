@@ -29,9 +29,19 @@ cove_pull() {
     local arg_site=""
     local arg_tenant=""
     local force=false
+    # --db-only / --files-only refresh one half of an existing site and leave
+    # the other as it is: the remote backup carries only that half, and the
+    # restore touches only it.
+    local only=""
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --proxy-uploads) proxy_uploads=true; shift ;;
+            --db-only|--files-only)
+                local this="${1#--}"; this="${this%-only}"
+                if [ -n "$only" ] && [ "$only" != "$this" ]; then
+                    log_error "--db-only and --files-only can't be used together. Leave both off to pull everything."
+                fi
+                only="$this"; shift ;;
             --tenant) [ $# -ge 2 ] || log_error "--tenant needs a value."; arg_tenant="$2"; shift 2 ;;
             --tenant=*) arg_tenant="${1#*=}"; shift ;;
             --force|--yes|-y) force=true; shift ;;
@@ -44,7 +54,7 @@ cove_pull() {
             -h|--help) display_command_help pull; exit 0 ;;
             *)
                 gum style --foreground red "❌ Unknown option: $1" >&2
-                echo "Usage: cove pull [--ssh \"user@host -p 22\"] [--path public/] [--tenant <id|domain>] [--site <name>] [--proxy-uploads] [--yes]" >&2
+                echo "Usage: cove pull [--ssh \"user@host -p 22\"] [--path public/] [--tenant <id|domain>] [--site <name>] [--db-only|--files-only] [--proxy-uploads] [--yes]" >&2
                 exit 1
                 ;;
         esac
@@ -56,6 +66,15 @@ cove_pull() {
     # proposes a site name derived from the remote URL.)
     if is_noninteractive && [ -z "$arg_site" ]; then
         require_interactive "Choosing a destination site" "--site <name> (an existing site is overwritten, a new name is created)"
+    fi
+    # Half a site can only go into a whole one: a new site would have the
+    # remote's database and none of its plugins or themes, or the reverse.
+    local only_flag=""
+    if [ -n "$only" ]; then
+        only_flag="--$only-only"
+        if [ -n "$arg_site" ] && [ ! -f "$SITES_DIR/${arg_site%.localhost}.localhost/public/wp-config.php" ]; then
+            log_error "$only_flag refreshes an existing WordPress site, and '${arg_site%.localhost}' isn't one. Leave $only_flag off to pull the whole site into a new one."
+        fi
     fi
 
     # Define quiet SSH options to prevent host key warnings. ControlMaster
@@ -211,7 +230,12 @@ cove_pull() {
         done
 
         local destination_choice
-        destination_choice=$(gum choose "New Site" "${wp_sites[@]}")
+        if [ -n "$only" ]; then
+            [ ${#wp_sites[@]} -gt 0 ] || log_error "$only_flag refreshes an existing WordPress site, and there are none yet. Leave $only_flag off to pull the whole site."
+            destination_choice=$(gum choose "${wp_sites[@]}")
+        else
+            destination_choice=$(gum choose "New Site" "${wp_sites[@]}")
+        fi
         if [ -z "$destination_choice" ]; then log_error "No destination selected."; fi
 
         if [ "$destination_choice" == "New Site" ]; then
@@ -234,8 +258,11 @@ cove_pull() {
         # Overwriting destroys the local site's files and database, so it needs
         # an explicit yes: the confirm interactively, --yes when headless.
         if ! $force; then
+            local what="All its files and database content will be replaced."
+            [ "$only" = db ] && what="Its database will be replaced; its files stay as they are."
+            [ "$only" = files ] && what="Its files will be replaced (wp-config.php is kept); its database stays as it is."
             require_interactive "Overwriting the existing site '${site_name}'" "--yes to confirm the overwrite"
-            if ! gum confirm "Are you sure you want to overwrite '${site_name}'? All its files and database content will be replaced."; then
+            if ! gum confirm "Are you sure you want to overwrite '${site_name}'? $what"; then
                 echo "🚫 Pull cancelled."
                 exit 0
             fi
@@ -256,7 +283,11 @@ cove_pull() {
     # what makes this work against hosts whose WordPress URL isn't publicly
     # reachable (staging behind auth, private networks, a sandbox whose `home`
     # still points at a provisioning template).
-    log_step "Generating backup for ${remote_url}..."
+    case "$only" in
+        db)    log_step "Generating a database backup for ${remote_url}..." ;;
+        files) log_step "Generating a files backup for ${remote_url} (no database)..." ;;
+        *)     log_step "Generating backup for ${remote_url}..." ;;
+    esac
     local -a backup_args=()
     if [ "$proxy_uploads" = true ]; then
         log_success "Uploads will be excluded from the backup and proxied instead."
@@ -265,7 +296,7 @@ cove_pull() {
 
     local remote_archive
     remote_archive=$(transfer_remote "$ssh_opts" "$remote_ssh" backup "$remote_path" \
-        ${backup_args[@]+"${backup_args[@]}"} $tenant_flag $wp_cli_flag)
+        ${backup_args[@]+"${backup_args[@]}"} $only_flag $tenant_flag $wp_cli_flag)
     if [ -z "$remote_archive" ]; then
         log_error "Failed to generate a backup on the remote."
     fi
@@ -295,7 +326,7 @@ cove_pull() {
     # BROKE the overwrite path: the destination has to still be a working
     # WordPress for the restore to read its current URL and rewrite links.
     log_step "Restoring backup to ${site_name}.localhost..."
-    if ! transfer_local restore "$dest_path" "$local_archive" --url-to="$local_url"; then
+    if ! transfer_local restore "$dest_path" "$local_archive" --url-to="$local_url" $only_flag; then
         rm -rf "$dl_dir"
         ssh $ssh_opts $remote_ssh "rm -f $remote_archive_q" 2>/dev/null
         log_error "The restore failed."

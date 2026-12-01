@@ -20598,7 +20598,7 @@ display_command_help() {
             ;;
         pull)
             echo "Usage: cove pull [--ssh \"user@host -p 22\"] [--path public/] [--tenant <id|domain>]"
-            echo "                 [--site <name>] [--proxy-uploads] [--yes]"
+            echo "                 [--site <name>] [--db-only | --files-only] [--proxy-uploads] [--yes]"
             echo ""
             echo "Pulls a remote WordPress site into Cove. Creates a backup on the remote,"
             echo "pulls it down, and configures it to run locally."
@@ -20615,6 +20615,11 @@ display_command_help() {
             echo "                   comes down. Its /content/<id>/ links move to wp-content."
             echo "  --site <name>    Destination site. An existing site is OVERWRITTEN;"
             echo "                   an unused name is created."
+            echo "  --db-only        Refresh only the database of an existing site: its files stay"
+            echo "                   as they are, and the remote's URLs are rewritten to the local"
+            echo "                   one. Only the database dump comes down."
+            echo "  --files-only     Refresh only the files of an existing site (its wp-config.php"
+            echo "                   is kept): the database stays as it is, and no dump is made."
             echo "  --yes, -y        Skip the overwrite confirmation. Required (instead of the"
             echo "                   prompt) when overwriting an existing site headlessly."
             echo "  --proxy-uploads  Excludes the 'wp-content/uploads' directory from the backup and"
@@ -20623,6 +20628,7 @@ display_command_help() {
             echo ""
             echo "Examples:"
             echo "  cove pull --ssh \"dev@example.com -p 22\" --site myblog --yes"
+            echo "  cove pull --ssh \"dev@example.com -p 22\" --site myblog --db-only --yes"
             echo "  cove pull --ssh \"dev@example.com -p 22\" --tenant example.org --site example --yes"
             ;;
         push)

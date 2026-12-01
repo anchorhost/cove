@@ -56,6 +56,7 @@ WP_CLI_PHAR=""   # optional sideloaded phar path (--wp-cli=)
 TENANT=""        # WP Freighter tenant id (--tenant=), exported as STACKED_SITE_ID
 ONLY_PREFIX=false  # dump only the tables under the site's own prefix (--only-prefix)
 REFUSE_FREIGHTER=false  # a whole-site restore refuses a WP Freighter host (--refuse-freighter)
+ONLY=""          # db | files: back up or restore just the database (--db-only) or just the files (--files-only)
 
 log()  { [ "${QUIET:-false}" = true ] || echo "$@" >&2; }
 die()  { echo "cove-transfer: $*" >&2; exit 1; }
@@ -887,6 +888,12 @@ cmd_backup() {
         tenant_check || die "$TENANT_ERROR"
         stage=$(mktemp -d "$parent/.cove-tenant-XXXXXX") || die "mktemp failed"
         tree="$stage/$base"
+    elif [ "$ONLY" = db ]; then
+        # The database alone: the dump goes in a private folder of its own,
+        # never the web root, beside a .cove-source naming the table prefix.
+        # The site's wp-config.php (and its credentials) stays out.
+        stage=$(mktemp -d "$parent/.cove-db-XXXXXX") || die "mktemp failed"
+        tree="$stage/$base"
     fi
 
     # The dump lands inside the tree so it travels in the archive, exactly
@@ -894,7 +901,7 @@ cmd_backup() {
     # for as long as the archive takes to build — on a live host when `cove
     # pull` runs this. So: a name nobody can guess (it used to be a fixed
     # db_export.sql), readable by this user only, and removed however this exits.
-    log "Exporting database..."
+    [ "$ONLY" = files ] || log "Exporting database..."
     local dump_rand
     dump_rand=$( (head -c 8 /dev/urandom | od -An -tx1 | tr -d ' \n') 2>/dev/null )
     [ -n "$dump_rand" ] || dump_rand="$$$(date +%s)"
@@ -910,8 +917,18 @@ cmd_backup() {
     # shellcheck disable=SC2064
     trap "$cleanup; exit 1" HUP INT TERM PIPE
 
-    if [ -n "$stage" ]; then
-        stage_tenant "$site_dir" "$tree" || die "Could not stage tenant $TENANT's files."
+    if [ -n "$stage" ] && [ -z "$TENANT" ]; then
+        mkdir -p "$tree" || die "Could not make a staging folder."
+        local db_prefix
+        db_prefix=$($WP config get table_prefix --path="$site_dir" --skip-plugins --skip-themes 2>/dev/null)
+        [ -n "$db_prefix" ] || db_prefix=$(read_table_prefix "$site_dir/wp-config.php")
+        echo "table_prefix=$db_prefix" > "$tree/.cove-source"
+    elif [ -n "$stage" ]; then
+        if [ "$ONLY" = db ]; then
+            mkdir -p "$tree" || die "Could not make a staging folder."
+        else
+            stage_tenant "$site_dir" "$tree" || die "Could not stage tenant $TENANT's files."
+        fi
         # Read by restore: the prefix the tables carry and where the tenant's
         # files were served from, so its URLs can move to wp-content.
         {
@@ -926,11 +943,15 @@ cmd_backup() {
     # A tenant, or a push to one, takes only the tables under its own prefix:
     # the database is shared with every other site on the host.
     local tables=""
-    if [ -n "$TENANT" ] || $ONLY_PREFIX; then
+    if [ "$ONLY" = files ]; then
+        log "Skipping the database (--files-only)."
+    elif [ -n "$TENANT" ] || $ONLY_PREFIX; then
         tables=$($WP db tables --all-tables-with-prefix --format=csv --path="$site_dir" --skip-plugins --skip-themes 2>/dev/null)
         [ -n "$tables" ] || die "No tables found under this site's prefix."
     fi
-    if [ "$DB_DUMP" = native ]; then
+    if [ "$ONLY" = files ]; then
+        :
+    elif [ "$DB_DUMP" = native ]; then
         ( umask 077; $WP db export "$dump" --path="$site_dir" --add-drop-table \
             --default-character-set=utf8mb4 ${tables:+"--tables=$tables"} --skip-plugins --skip-themes >&2 ) \
             || die "Database export failed."
@@ -1215,6 +1236,10 @@ cmd_restore() {
 
     [ -d "$site_dir" ] || die "Site directory not found: $site_dir"
     [ -f "$archive" ]  || die "Archive not found: $archive"
+    # A tenant restore swaps its folder and tables as one unit (with its own undo).
+    if [ -n "$TENANT" ] && [ -n "$ONLY" ]; then
+        die "--$ONLY-only is not supported with --tenant. Nothing was changed."
+    fi
     resolve_wp || die "WP-CLI not found and no PHP to run a phar with."
     resolve_extractor "$archive" || die "No way to extract the archive (need unzip, tar, or PHP zip support)."
     resolve_db
@@ -1294,7 +1319,11 @@ cmd_restore() {
     local sql
     sql=$(find "$work" -maxdepth 6 -type f \( -name '*.sql' -o -name '*.sql.gz' \) -not -path '*/wp-content/*' -not -path '*/wp-includes/*' -not -path '*/wp-admin/*' 2>/dev/null | while IFS= read -r f; do printf '%s\t%s\n' "$(wc -c < "$f" | tr -d ' ')" "$f"; done | sort -rn | head -1 | cut -f2-)
     [ -n "$sql" ] || sql=$(find "$work" -maxdepth 8 -type f \( -name '*.sql' -o -name '*.sql.gz' \) 2>/dev/null | while IFS= read -r f; do printf '%s\t%s\n' "$(wc -c < "$f" | tr -d ' ')" "$f"; done | sort -rn | head -1 | cut -f2-)
-    [ -n "$sql" ] || die "No .sql file found in the archive."
+    if [ "$ONLY" = files ]; then
+        sql=""
+    else
+        [ -n "$sql" ] || die "No .sql file found in the archive."
+    fi
     case "$sql" in
         *.gz)
             log "Unpacking $(basename "$sql")..."
@@ -1314,43 +1343,49 @@ cmd_restore() {
     # ones that work here. Shipping the source's would point the restored site
     # at a database that does not exist on this machine.
     local keep_config=""
-    if [ -f "$site_dir/wp-config.php" ]; then
+    if [ "$ONLY" = db ]; then
+        # The site's files stay exactly as they are; only the database below.
+        :
+    elif [ -f "$site_dir/wp-config.php" ]; then
         keep_config="$held/wp-config.php.keep"
         cp "$site_dir/wp-config.php" "$keep_config"
     fi
 
-    # --keep paths (files or folders): the destination's own copy survives
-    # the swap, the same way wp-config.php does. `cove push` keeps the
-    # remote's mu-plugin of the same name as Cove's local-only helper, which
-    # never leaves the machine, and the host's own mu-plugins (Kinsta's).
-    local k
-    for k in ${keeps[@]+"${keeps[@]}"}; do
-        if [ -e "$site_dir/$k" ]; then
-            mkdir -p "$held/keep/$(dirname "$k")"
-            cp -Rp "$site_dir/$k" "$held/keep/$k"
-        fi
-    done
+    if [ "$ONLY" != db ]; then
+        # --keep paths (files or folders): the destination's own copy survives
+        # the swap, the same way wp-config.php does. `cove push` keeps the
+        # remote's mu-plugin of the same name as Cove's local-only helper, which
+        # never leaves the machine, and the host's own mu-plugins (Kinsta's).
+        local k
+        for k in ${keeps[@]+"${keeps[@]}"}; do
+            if [ -e "$site_dir/$k" ]; then
+                mkdir -p "$held/keep/$(dirname "$k")"
+                cp -Rp "$site_dir/$k" "$held/keep/$k"
+            fi
+        done
 
-    log "Replacing files..."
-    # Clear the destination except wp-config.php, then move the new tree in.
-    # Dumps at the top of the tree (the db_export-*.sql that backup packs
-    # there) are imported from where they sit, never copied into the web
-    # root, where a failed step below would have left them downloadable.
-    find "$site_dir" -mindepth 1 -maxdepth 1 ! -name 'wp-config.php' -exec rm -rf {} + 2>/dev/null
-    ( cd "$src" && find . -mindepth 1 -maxdepth 1 ! -name 'wp-config.php' \
-        ! -name '*.sql' ! -name '*.sql.gz' ! -name '.cove-source' \
-        -exec cp -R {} "$site_dir/" \; ) || die "Copying files failed."
-    for k in ${keeps[@]+"${keeps[@]}"}; do
-        if [ -e "$held/keep/$k" ]; then
-            rm -rf "${site_dir:?}/$k"
-            mkdir -p "$site_dir/$(dirname "$k")"
-            cp -Rp "$held/keep/$k" "$site_dir/$k"
-        fi
-    done
-    if [ -n "$keep_config" ]; then
-        cp "$keep_config" "$site_dir/wp-config.php"
+        log "Replacing files..."
+        # Clear the destination except wp-config.php, then move the new tree in.
+        # Dumps at the top of the tree (the db_export-*.sql that backup packs
+        # there) are imported from where they sit, never copied into the web
+        # root, where a failed step below would have left them downloadable.
+        find "$site_dir" -mindepth 1 -maxdepth 1 ! -name 'wp-config.php' -exec rm -rf {} + 2>/dev/null
+        ( cd "$src" && find . -mindepth 1 -maxdepth 1 ! -name 'wp-config.php' \
+            ! -name '*.sql' ! -name '*.sql.gz' ! -name '.cove-source' \
+            -exec cp -R {} "$site_dir/" \; ) || die "Copying files failed."
+        for k in ${keeps[@]+"${keeps[@]}"}; do
+            if [ -e "$held/keep/$k" ]; then
+                rm -rf "${site_dir:?}/$k"
+                mkdir -p "$site_dir/$(dirname "$k")"
+                cp -Rp "$held/keep/$k" "$site_dir/$k"
+            fi
+        done
+        [ -z "$keep_config" ] || cp "$keep_config" "$site_dir/wp-config.php"
+        rm -f "$site_dir"/*.sql
+    fi
 
-        # Keeping the config also keeps its $table_prefix — almost always `wp_`
+    if [ "$ONLY" != files ] && [ -f "$site_dir/wp-config.php" ]; then
+        # The destination's config keeps its own $table_prefix — almost always `wp_`
         # from `cove add` — while the dump carries the source's tables under
         # whatever prefix the source used. Left alone, WordPress looks for
         # wp_options in a database full of xyz_options, and the URL rewrite
@@ -1371,49 +1406,52 @@ cmd_restore() {
                 || die "Could not update \$table_prefix in wp-config.php."
         fi
     fi
-    rm -f "$site_dir"/*.sql
-
-    log "Importing database..."
-    if [ "$DB_LOAD" = native ]; then
-        sql=$(dump_for_this_client "$site_dir" "$sql" "$held/client.sql") \
-            || die "Could not prepare the dump for this host's database client."
-        $WP db reset --yes --path="$site_dir" --skip-plugins --skip-themes >&2 \
-            || die "Database reset failed."
-    else
-        log "  (no mysql client — importing through WordPress)"
-        # The dump's DROP TABLE statements make a separate reset unnecessary,
-        # which matters here because `wp db reset` also needs the native client.
-    fi
-    db_load "$site_dir" "$sql" || die "Database import failed."
-    # Not fatal: a dump from a MySQL server with GTIDs sets @@GLOBAL.GTID_PURGED,
-    # which MariaDB refuses while everything else imports fine.
-    [ "$IMPORT_ERRORS" = 0 ] || log "⚠️  The database refused $IMPORT_ERRORS statement(s) from the dump (above). Check that the site's tables all arrived."
 
     local rewrite_failed=""
-    if [ -n "$url_to" ]; then
-        local url_from
-        url_from=$($WP option get home --path="$site_dir" --skip-plugins --skip-themes) \
-            || die "Could not read the imported site's home URL; URL rewriting did not complete."
-        [ -n "$url_from" ] || die "The imported site's home URL is empty; URL rewriting did not complete."
-        rewrite_source_urls "$site_dir" "$src" "$url_from" --all-tables
-        if [ "$url_from" != "$url_to" ]; then
-            log "Rewriting URLs: $url_from -> $url_to"
-            # A failure here must not stop the two updates below: on `cove
-            # push` this runs on the live server, and a home left at the
-            # local address would send every visitor there. Finish, then fail.
-            $WP search-replace "$url_from" "$url_to" --all-tables --skip-columns=guid \
-                --path="$site_dir" --skip-plugins --skip-themes --quiet >&2 \
-                || rewrite_failed="search-replace $url_from -> $url_to failed (above)"
-            # search-replace covers serialized data but not a home/siteurl that
-            # differed in scheme only; set them outright to be certain.
-            $WP option update home "$url_to" --path="$site_dir" --skip-plugins --skip-themes --quiet >&2 \
-                && $WP option update siteurl "$url_to" --path="$site_dir" --skip-plugins --skip-themes --quiet >&2 \
-                || rewrite_failed="${rewrite_failed:+$rewrite_failed; }setting home and siteurl to $url_to failed"
+    if [ "$ONLY" = files ]; then
+        log "Leaving the database as it is (--files-only)."
+    else
+        log "Importing database..."
+        if [ "$DB_LOAD" = native ]; then
+            sql=$(dump_for_this_client "$site_dir" "$sql" "$held/client.sql") \
+                || die "Could not prepare the dump for this host's database client."
+            $WP db reset --yes --path="$site_dir" --skip-plugins --skip-themes >&2 \
+                || die "Database reset failed."
+        else
+            log "  (no mysql client — importing through WordPress)"
+            # The dump's DROP TABLE statements make a separate reset unnecessary,
+            # which matters here because `wp db reset` also needs the native client.
+        fi
+        db_load "$site_dir" "$sql" || die "Database import failed."
+        # Not fatal: a dump from a MySQL server with GTIDs sets @@GLOBAL.GTID_PURGED,
+        # which MariaDB refuses while everything else imports fine.
+        [ "$IMPORT_ERRORS" = 0 ] || log "⚠️  The database refused $IMPORT_ERRORS statement(s) from the dump (above). Check that the site's tables all arrived."
+
+        if [ -n "$url_to" ]; then
+            local url_from
+            url_from=$($WP option get home --path="$site_dir" --skip-plugins --skip-themes) \
+                || die "Could not read the imported site's home URL; URL rewriting did not complete."
+            [ -n "$url_from" ] || die "The imported site's home URL is empty; URL rewriting did not complete."
+            rewrite_source_urls "$site_dir" "$src" "$url_from" --all-tables
+            if [ "$url_from" != "$url_to" ]; then
+                log "Rewriting URLs: $url_from -> $url_to"
+                # A failure here must not stop the two updates below: on `cove
+                # push` this runs on the live server, and a home left at the
+                # local address would send every visitor there. Finish, then fail.
+                $WP search-replace "$url_from" "$url_to" --all-tables --skip-columns=guid \
+                    --path="$site_dir" --skip-plugins --skip-themes --quiet >&2 \
+                    || rewrite_failed="search-replace $url_from -> $url_to failed (above)"
+                # search-replace covers serialized data but not a home/siteurl that
+                # differed in scheme only; set them outright to be certain.
+                $WP option update home "$url_to" --path="$site_dir" --skip-plugins --skip-themes --quiet >&2 \
+                    && $WP option update siteurl "$url_to" --path="$site_dir" --skip-plugins --skip-themes --quiet >&2 \
+                    || rewrite_failed="${rewrite_failed:+$rewrite_failed; }setting home and siteurl to $url_to failed"
+            fi
         fi
     fi
 
     $WP cache flush --path="$site_dir" --skip-plugins --skip-themes --quiet >&2 2>/dev/null
-    [ -z "$rewrite_failed" ] || die "The files and database were restored, but the URL rewrite did not complete: $rewrite_failed. Finish it with: wp search-replace '$url_from' '$url_to' --all-tables --skip-columns=guid"
+    [ -z "$rewrite_failed" ] || die "The restore finished, but the URL rewrite did not complete: $rewrite_failed. Finish it with: wp search-replace '$url_from' '$url_to' --all-tables --skip-columns=guid"
     log "Restore complete."
 }
 
@@ -1427,6 +1465,8 @@ for a in "$@"; do
         --wp-cli=*) WP_CLI_PHAR="${a#--wp-cli=}" ;;
         --tenant=*) TENANT="${a#--tenant=}" ;;
         --only-prefix) ONLY_PREFIX=true ;;
+        --db-only)     ONLY=db ;;
+        --files-only)  ONLY=files ;;
         --refuse-freighter) REFUSE_FREIGHTER=true ;;
         *)          ARGS+=("$a") ;;
     esac
