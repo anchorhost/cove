@@ -125,7 +125,7 @@ Cove provides a simple set of commands to manage your local environment. Whereve
 
 | Command | Description |
 | --- | --- |
-| `cove pull [--proxy-uploads] [--tenant <id\|domain>]` | Pulls a remote WordPress site into Cove via SSH. Use `--proxy-uploads` to proxy media instead of downloading. On a WP Freighter host, `--tenant` (or the picker) pulls one tenant: its tables, its own files, and the core it runs on. |
+| `cove pull [--proxy-uploads] [--db-only\|--files-only] [--tenant <id\|domain>]` | Pulls a remote WordPress site into Cove via SSH. Use `--proxy-uploads` to proxy media instead of downloading. `--db-only` refreshes an existing site's database (URLs rewritten, files untouched); `--files-only` refreshes its files (wp-config.php kept, database untouched). On a WP Freighter host, `--tenant` (or the picker) pulls one tenant: its tables, its own files, and the core it runs on. |
 | `cove push [--tenant <id\|domain>]` | Pushes a local Cove site to a remote WordPress site via SSH. On a WP Freighter host it always goes to one tenant, replacing only that tenant's tables and own folder; a push over the whole install is refused. |
 | `cove transfer probe [site] [--tenant=<id>]` | Reports which tools the backup/restore engine behind `pull` and `push` will use on a host. The engine degrades gracefully — zip, then tar, then PHP; mysqldump, or WordPress's own `$wpdb` when there is no MySQL client. |
 
