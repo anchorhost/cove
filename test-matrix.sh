@@ -199,7 +199,7 @@ lane_a() {
             res "$c" install PASS
         else
             res "$c" install FAIL
-            for k in add_latest add_pinned add_plain add_from clone rename login login_rewrite delete status health mailpit mail mcp laravel logrotate xdebug reboot xdebug_boot uninstall; do res "$c" "$k" SKIP; done
+            for k in add_latest add_pinned add_plain add_from clone rename login login_rewrite import delete status health mailpit mail mcp laravel logrotate xdebug reboot xdebug_boot uninstall; do res "$c" "$k" SKIP; done
             return
         fi
 
@@ -297,6 +297,39 @@ LOGINREWRITE
             res "$c" login_rewrite PASS
         else
             res "$c" login_rewrite FAIL
+        fi
+
+        # `cove import` rewrites the source's URLs even when the `php` first
+        # on PATH can't run WordPress (Arch's stock php has no mysqli, #9):
+        # the helper's WP-CLI has to run on Cove's PHP. And a search-replace
+        # that fails still leaves home/siteurl set, then fails the import.
+        if cx "$c" bash -s <<'IMPORT'
+fail() { echo "import: $*" >&2; exit 1; }
+d=$(mktemp -d); real_wp=$(command -v wp) || fail "no wp"
+mkdir -p "$d/bin" "$d/srfail" "$d/pack"
+printf '#!/bin/sh\necho "broken php" >&2\nexit 1\n' > "$d/bin/php"
+printf '#!/bin/sh\n[ "$1" = search-replace ] && exit 1\nexec %s "$@"\n' "$real_wp" > "$d/srfail/wp"
+chmod +x "$d/bin/php" "$d/srfail/wp"
+cove wp beta post create --post_title=imp --post_content='<a href="https://beta.localhost/x/">x</a>' --post_status=publish >/dev/null 2>&1 || fail "making a post"
+cove wp beta db export "$d/pack/db.sql" >/dev/null 2>&1 || fail "db export"
+cp -R /root/Cove/Sites/beta.localhost/public "$d/pack/public" && rm -rf "$d/pack/public/wp-content/mu-plugins"
+tar -czf "$d/beta.tar.gz" -C "$d/pack" public db.sql || fail "making the archive"
+PATH="$d/bin:$PATH" cove import imp "$d/beta.tar.gz" >/tmp/imp.log 2>&1 || fail "cove import: $(tail -n 5 /tmp/imp.log)"
+grep -q 'Rewriting URLs' /tmp/imp.log || fail "no rewrite: $(tail -n 5 /tmp/imp.log)"
+cove wp imp option get home 2>/dev/null | grep -Eqx 'https://imp\.localhost(:[0-9]+)?' || fail "home not rewritten"
+n=$(cove wp imp db query "SELECT COUNT(*) FROM wp_posts WHERE post_content LIKE '%beta.localhost%'" --skip-column-names 2>/dev/null)
+[ "$n" = 0 ] || fail "$n post(s) still name beta.localhost"
+if PATH="$d/srfail:$PATH" cove import imp2 "$d/beta.tar.gz" >/tmp/imp2.log 2>&1; then fail "a failed search-replace reported success"; fi
+grep -q 'URL rewrite did not complete' /tmp/imp2.log || fail "no rewrite error: $(tail -n 5 /tmp/imp2.log)"
+cove wp imp2 option get home 2>/dev/null | grep -Eqx 'https://imp2\.localhost(:[0-9]+)?' || fail "home not set after the failed search-replace"
+for s in imp imp2; do cove delete "$s" --force >/dev/null 2>&1 || fail "cove delete $s"; done
+rm -rf "$d"
+exit 0
+IMPORT
+        then
+            res "$c" import PASS
+        else
+            res "$c" import FAIL
         fi
 
         if cx "$c" cove delete alpha2 && ! cx "$c" test -d /root/Cove/Sites/alpha2.localhost; then
