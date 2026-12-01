@@ -199,7 +199,7 @@ lane_a() {
             res "$c" install PASS
         else
             res "$c" install FAIL
-            for k in add_latest add_pinned add_plain add_from clone rename login login_rewrite import pull delete status health mailpit mail mcp laravel logrotate xdebug reboot xdebug_boot uninstall; do res "$c" "$k" SKIP; done
+            for k in add_latest add_pinned add_plain add_from clone rename login login_rewrite import pull delete status health mailpit mail mcp laravel logrotate loopback xdebug reboot xdebug_boot uninstall; do res "$c" "$k" SKIP; done
             return
         fi
 
@@ -582,6 +582,66 @@ LOGROTATE
             res "$c" logrotate PASS
         else
             res "$c" logrotate FAIL
+        fi
+
+        # COVE_LOOPBACK_ONLY (#10): ports 80 and 443 answer on loopback only
+        # (IPv4, and IPv6 where the container has it), port 80 redirects, a
+        # cove lan site still answers on the container's own address, and
+        # cove health says so. Taken out again, the sites listen on every
+        # address and the guard answers 403 there as before.
+        if cx "$c" bash -s <<'LOOPBACK'
+fail() { echo "loopback: $*" >&2; exit 1; }
+CFG=/root/Cove/config
+ip=$(hostname -I 2>/dev/null | tr ' ' '\n' | grep -E '^[0-9]+\.' | grep -v '^127\.' | head -1)
+[ -n "$ip" ] || ip=$(ip -4 -o addr show scope global 2>/dev/null | awk '{sub(/\/.*/, "", $4); print $4; exit}')
+[ -n "$ip" ] || fail "no address for the container"
+up() {
+    local i code
+    for i in $(seq 1 15); do
+        code=$(curl -sk -o /dev/null -w '%{http_code}' --max-time 20 https://alpha.localhost/)
+        [ "$code" = 200 ] && return 0
+        sleep 2
+    done
+    fail "alpha not answering after $1 ($code): $(tail -n 5 /tmp/lb.log 2>/dev/null)"
+}
+at() { curl -sk -g -o /dev/null -w '%{http_code}' --max-time 5 --resolve "alpha.localhost:$2:$1" "https://alpha.localhost:$2/"; }
+sed -i '/^COVE_LOOPBACK_ONLY=/d' "$CFG"
+echo "COVE_LOOPBACK_ONLY='true'" >> "$CFG"
+cove reload >/tmp/lb.log 2>&1 || fail "reload with the setting: $(tail -n 5 /tmp/lb.log)"
+up "the setting went in"
+grep -q 'default_bind 127.0.0.1' /root/Cove/Caddyfile || fail "no default_bind in the Caddyfile"
+if grep -q '^00000000000000000000000000000001 ' /proc/net/if_inet6 2>/dev/null; then
+    [ "$(at '[::1]' 443)" = 200 ] || fail "alpha on [::1] answered $(at '[::1]' 443)"
+else
+    grep -q 'default_bind 127.0.0.1 ::1' /root/Cove/Caddyfile && fail "::1 in default_bind without IPv6 on loopback"
+fi
+[ "$(at "$ip" 443)" = 000 ] || fail "port 443 answered on $ip with the setting on ($(at "$ip" 443))"
+code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "http://$ip/")
+[ "$code" = 000 ] || fail "port 80 answered on $ip with the setting on ($code)"
+r=$(curl -s -o /dev/null -w '%{http_code} %{redirect_url}' --max-time 10 -H 'Host: alpha.localhost' http://127.0.0.1/x)
+[ "$r" = "301 https://alpha.localhost/x" ] || fail "port 80 on loopback answered '$r'"
+cove lan enable alpha >/tmp/lb.log 2>&1 || fail "cove lan enable: $(tail -n 5 /tmp/lb.log)"
+lp=$(sed -n 's/^port=//p' /root/Cove/Sites/alpha.localhost/lan_config)
+code=000
+for i in $(seq 1 10); do code=$(curl -sk -o /dev/null -w '%{http_code}' --max-time 10 "https://$ip:$lp/"); [ "$code" != 000 ] && break; sleep 2; done
+[ "$code" != 000 ] || fail "the LAN site on $ip:$lp did not answer"
+cove lan disable alpha >/tmp/lb.log 2>&1 || fail "cove lan disable: $(tail -n 5 /tmp/lb.log)"
+cove health >/tmp/lb-health.log 2>&1
+grep -q 'Loopback only' /tmp/lb-health.log || fail "cove health doesn't mention the setting"
+grep -q 'refuse other machines' /tmp/lb-health.log || fail "cove health: $(grep -A1 'Answering' /tmp/lb-health.log)"
+sed -i '/^COVE_LOOPBACK_ONLY=/d' "$CFG"
+cove reload >/tmp/lb.log 2>&1 || fail "reload without the setting: $(tail -n 5 /tmp/lb.log)"
+up "the setting came out"
+grep -q 'default_bind' /root/Cove/Caddyfile && fail "default_bind left in the Caddyfile"
+code=""
+for i in $(seq 1 10); do code=$(at "$ip" 443); [ "$code" = 403 ] && break; sleep 2; done
+[ "$code" = 403 ] || fail "without the setting, alpha on $ip answered $code (expected the guard's 403)"
+exit 0
+LOOPBACK
+        then
+            res "$c" loopback PASS
+        else
+            res "$c" loopback FAIL
         fi
 
         # Xdebug: without a terminal `cove xdebug on` names the packages to
