@@ -4901,6 +4901,17 @@ cove_respawn_caddy() {
         start_caddy_service
     fi
     for _ in $(seq 1 200); do is_caddy_running && { rc=0; break; }; sleep 0.3; done
+    # Caddy opens its admin port before it starts the sites, so a site asked
+    # right after this returned got no answer for a second or so (seen as
+    # 000 in the test matrix). Wait, up to 15 s, for the dashboard to answer
+    # over HTTPS: any status will do, a refused connection or a failed TLS
+    # handshake won't.
+    if [ "$rc" -eq 0 ]; then
+        for _ in $(seq 1 30); do
+            [ "$(curl -sk -o /dev/null -w '%{http_code}' --max-time 2 --resolve "cove.localhost:${HTTPS_PORT:-443}:127.0.0.1" "https://cove.localhost:${HTTPS_PORT:-443}/" 2>/dev/null)" != 000 ] && break
+            sleep 0.5
+        done
+    fi
     eval "${term_trap:-trap - TERM}"
     return "$rc"
 }
