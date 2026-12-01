@@ -6,7 +6,13 @@
 
 * **`cove pull --db-only` and `--files-only`:** refreshing a local copy used to mean pulling the whole site again, uploads and all, and replacing everything you had changed locally. `--db-only` brings down just the database and imports it into an existing site, with the remote's URLs rewritten to the local one, and leaves its files as they are; the remote's dump is made in a private folder beside the site rather than in its web root, and its `wp-config.php` stays on the server. `--files-only` replaces the files (keeping the local `wp-config.php`) and leaves the database as it is, and no dump is made on the remote. Both refresh an existing WordPress site, so a name that isn't one is refused before anything connects, and the interactive picker leaves out **New Site**. They work with `--tenant` and `--proxy-uploads`.
 
+### 🛠️ Improvements & Changes
+
+* **Cove keeps WP-CLI up to date:** on Linux, `cove install` downloaded WP-CLI's phar once, unchecked, and nothing ever updated it. It now checks the download against the SHA-512 WP-CLI publishes beside it, and every `cove upgrade` compares the installed phar with WP-CLI's latest stable release and replaces it when a newer one is out (one small request when nothing changed). A newer WP-CLI than the stable one, such as a nightly, or a `wp` that Cove didn't install, is left alone. On macOS WP-CLI comes from Homebrew, and the upgrade says when `brew upgrade wp-cli` has a newer one.
+
 ### 🔒 Security & Bug Fixes
+
+* **`cove wp` no longer prints WP-CLI's own deprecation warnings:** on PHP 8.5, WP-CLI 2.12 printed about 50 lines of `Deprecated: Using null as an array offset … Colors.php` with every command, from a library bug that is fixed upstream but not yet in a stable release. `cove wp` (and so the dashboard's console and the MCP `wp` tool) now drops exactly those lines. Every other warning still shows, including deprecations from plugins, themes and code run with `wp eval`.
 
 * **Mailpit on Linux is a pinned, checked release:** Cove installed Mailpit with the install script from Mailpit's `develop` branch, which fetched whatever release was newest and ran as root with nothing verified. Cove now downloads the release it names (1.34.1) and installs it only when the download matches the SHA-256 Cove carries for it. Each Cove release can move the pin forward, and an upgrade replaces an older Mailpit that Cove installed in `/usr/local/bin`. A newer one, or one installed some other way, is left alone. macOS keeps using Homebrew's.
 
