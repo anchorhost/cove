@@ -79,7 +79,12 @@ cove_import() {
     local site_dir="$SITES_DIR/$site_name.localhost"
     echo "   2/2 Restoring the archive…"
     if ! transfer_local restore "$site_dir/public" "$archive" --url-to="$(url_for "$site_name.localhost")"; then
-        gum style --foreground red "❌ Error: The restore failed. The empty site '$site_name.localhost' was left in place —" "remove it with: cove delete $site_name"
+        # The helper's own error is above. It can stop before anything
+        # arrives, or after the files and database did (a URL rewrite that
+        # failed), so don't call the site empty.
+        gum style --foreground red "❌ Error: The restore did not finish (see above). '$site_name.localhost' was left in place." \
+            "If only the URL rewrite failed, run the search-replace named above with: cove wp $site_name search-replace …" \
+            "To start over, remove it with: cove delete $site_name"
         exit 1
     fi
 

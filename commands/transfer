@@ -1389,25 +1389,31 @@ cmd_restore() {
     # which MariaDB refuses while everything else imports fine.
     [ "$IMPORT_ERRORS" = 0 ] || log "⚠️  The database refused $IMPORT_ERRORS statement(s) from the dump (above). Check that the site's tables all arrived."
 
+    local rewrite_failed=""
     if [ -n "$url_to" ]; then
         local url_from
         url_from=$($WP option get home --path="$site_dir" --skip-plugins --skip-themes) \
             || die "Could not read the imported site's home URL; URL rewriting did not complete."
         [ -n "$url_from" ] || die "The imported site's home URL is empty; URL rewriting did not complete."
         rewrite_source_urls "$site_dir" "$src" "$url_from" --all-tables
-        if [ -n "$url_from" ] && [ "$url_from" != "$url_to" ]; then
+        if [ "$url_from" != "$url_to" ]; then
             log "Rewriting URLs: $url_from -> $url_to"
+            # A failure here must not stop the two updates below: on `cove
+            # push` this runs on the live server, and a home left at the
+            # local address would send every visitor there. Finish, then fail.
             $WP search-replace "$url_from" "$url_to" --all-tables --skip-columns=guid \
                 --path="$site_dir" --skip-plugins --skip-themes --quiet >&2 \
-                || die "URL rewriting failed."
+                || rewrite_failed="search-replace $url_from -> $url_to failed (above)"
             # search-replace covers serialized data but not a home/siteurl that
             # differed in scheme only; set them outright to be certain.
-            $WP option update home "$url_to" --path="$site_dir" --skip-plugins --skip-themes >&2 2>/dev/null
-            $WP option update siteurl "$url_to" --path="$site_dir" --skip-plugins --skip-themes >&2 2>/dev/null
+            $WP option update home "$url_to" --path="$site_dir" --skip-plugins --skip-themes --quiet >&2 \
+                && $WP option update siteurl "$url_to" --path="$site_dir" --skip-plugins --skip-themes --quiet >&2 \
+                || rewrite_failed="${rewrite_failed:+$rewrite_failed; }setting home and siteurl to $url_to failed"
         fi
     fi
 
-    $WP cache flush --path="$site_dir" --skip-plugins --skip-themes >&2 2>/dev/null
+    $WP cache flush --path="$site_dir" --skip-plugins --skip-themes --quiet >&2 2>/dev/null
+    [ -z "$rewrite_failed" ] || die "The files and database were restored, but the URL rewrite did not complete: $rewrite_failed. Finish it with: wp search-replace '$url_from' '$url_to' --all-tables --skip-columns=guid"
     log "Restore complete."
 }
 
