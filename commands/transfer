@@ -952,9 +952,14 @@ cmd_backup() {
     if [ "$ONLY" = files ]; then
         :
     elif [ "$DB_DUMP" = native ]; then
-        ( umask 077; $WP db export "$dump" --path="$site_dir" --add-drop-table \
-            --default-character-set=utf8mb4 ${tables:+"--tables=$tables"} --skip-plugins --skip-themes >&2 ) \
-            || die "Database export failed."
+        # WP-CLI 3.0 finds the dump binary through `which`, which some hosts
+        # don't have: it then refuses although mysqldump is right there. The
+        # PHP tier below needs neither.
+        if ! ( umask 077; $WP db export "$dump" --path="$site_dir" --add-drop-table \
+            --default-character-set=utf8mb4 ${tables:+"--tables=$tables"} --skip-plugins --skip-themes >&2 ); then
+            log "  (wp db export failed; exporting through WordPress instead)"
+            ( umask 077; wp_eval "$site_dir" php_dump_script "$dump" ${tables:+prefix} ) || die "Database export failed."
+        fi
     else
         log "  (no mysqldump — exporting through WordPress)"
         ( umask 077; wp_eval "$site_dir" php_dump_script "$dump" ${tables:+prefix} ) || die "Database export failed."

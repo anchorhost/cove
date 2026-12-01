@@ -427,6 +427,24 @@ wp_cli_install_phar() {
         && $SUDO_CMD mv -f /usr/local/bin/wp.new /usr/local/bin/wp
 }
 
+# WP-CLI 3.0 finds mariadb-dump/mysqldump and mariadb-check by running
+# `/usr/bin/env which`, and minimal RHEL (Rocky 9) and Arch installs have no
+# which: `wp db export` then says the binary "is not available" while it sits
+# in /usr/bin (and `cove login`'s URL rewrite, which saves the database
+# first, stops). Debian and Ubuntu always have it (debianutils).
+ensure_which_command() {
+    [ "$OS" = "linux" ] || return 0
+    command -v which >/dev/null 2>&1 && return 0
+    echo "   - Installing which (WP-CLI uses it to find mariadb-dump)..."
+    case "$PKG_MANAGER" in
+        dnf)    $SUDO_CMD dnf install -y -q which ;;
+        pacman) $SUDO_CMD pacman -S --needed --noconfirm which ;;
+        apt)    $SUDO_CMD apt-get install -y -qq debianutils ;;
+        *)      false ;;
+    esac >/dev/null 2>&1
+    command -v which >/dev/null 2>&1 || { echo "   - ⚠️  Could not install which; wp db export may not find mariadb-dump." >&2; return 1; }
+}
+
 # cove install on Linux.
 install_wp_cli_release() {
     local dir rc ver
@@ -21072,6 +21090,8 @@ main() {
             # The service restart just below picks the new binary up.
             mailpit_upgrade_to_pin || true
             # WP-CLI's latest stable release (Linux), or a note on macOS.
+            # which first: WP-CLI 3.0's db export needs it.
+            ensure_which_command || true
             wp_cli_upgrade_to_latest || true
             # Orphan-clearing mailpit runner + throttled KeepAlive. Safe to
             # re-run: rewrites the unit and restarts mailpit once.

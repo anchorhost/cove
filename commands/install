@@ -530,6 +530,7 @@ cove_install() {
     # where it isn't packaged, the latest stable phar, checked against its
     # published SHA-512 (install_wp_cli_release in main); cove upgrade keeps
     # it current. A wp already on PATH is left as it is.
+    ensure_which_command || true
     if [ "$OS" == "macos" ]; then
         install_dependency "wp" "wp-cli" "" "" ""
     elif ! command -v wp &> /dev/null; then
