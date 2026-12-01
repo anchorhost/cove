@@ -4878,9 +4878,12 @@ cove_respawn_caddy() {
 
 # Opt-in loopback listeners let local HTTPS coexist with services bound only
 # to another interface (for example, a VPN HTTPS endpoint). Defaults unchanged.
+# Caddy's automatic HTTP redirects copy each HTTPS block's bind, so the
+# Tailscale blocks below would open port 80 on every interface: they are
+# turned off, and cove_caddy_loopback_http_redirect does that job on loopback.
 cove_caddy_loopback_bind() {
     [ "$(config_get COVE_LOOPBACK_ONLY)" = true ] || return 0
-    printf '    default_bind 127.0.0.1 ::1'
+    printf '    default_bind 127.0.0.1 ::1\n    auto_https disable_redirects'
 }
 
 # Caddy's automatic HTTP redirect server does not inherit default_bind.
