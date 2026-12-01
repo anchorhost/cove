@@ -365,11 +365,15 @@ mailpit_upgrade_to_pin() {
     install_mailpit_release
 }
 
-# WP-CLI on Linux: its latest stable phar, from the builds repository its
-# own install instructions use, checked against the SHA-512 published beside
-# it. Unlike Mailpit it isn't pinned: Cove follows WP-CLI's stable releases
-# (see wp_cli_upgrade_to_latest). macOS installs Homebrew's wp-cli.
-WP_CLI_RELEASE_URL="https://raw.githubusercontent.com/wp-cli/builds/gh-pages/phar/wp-cli.phar"
+# WP-CLI on Linux: its latest stable release, from the assets of WP-CLI's
+# GitHub release, each checked against the SHA-512 published with it. Those
+# live under the version (wp-cli-3.0.0.phar and .sha512), so a pair never
+# changes once published. The unversioned wp-cli.phar in wp-cli/builds is
+# two files on a CDN that refreshes them separately: for some minutes after
+# a release, the new phar sat beside the old checksum (seen when 3.0.0 came
+# out mid-run, 2026-12-01). Not pinned: Cove follows WP-CLI's stable
+# releases (see wp_cli_upgrade_to_latest). macOS installs Homebrew's wp-cli.
+WP_CLI_RELEASES_URL="https://github.com/wp-cli/wp-cli/releases"
 
 cove_sha512() {
     if command -v sha512sum >/dev/null 2>&1; then
@@ -379,36 +383,37 @@ cove_sha512() {
     fi
 }
 
-# The SHA-512 published for the current stable phar; nothing when offline.
-wp_cli_release_sha512() {
-    curl -fsSL --max-time 20 "$WP_CLI_RELEASE_URL.sha512" 2>/dev/null | awk 'NR == 1 && /^[0-9a-f]{128}/ { print $1 }'
+# The latest stable version ("3.0.0"), from where GitHub's latest-release
+# link redirects; nothing when offline or the answer looks wrong.
+wp_cli_latest_version() {
+    curl -fsSLI -o /dev/null -w '%{url_effective}' --max-time 20 "$WP_CLI_RELEASES_URL/latest" 2>/dev/null \
+        | sed -nE 's#.*/tag/v([0-9]+\.[0-9]+\.[0-9]+)$#\1#p'
 }
 
-# The version a WP-CLI phar reports on Cove's PHP ("WP-CLI 2.12.0").
+# The version a WP-CLI phar reports on Cove's PHP ("WP-CLI 3.0.0").
 wp_cli_phar_version() {
     local fp
     fp=$(command -v frankenphp 2>/dev/null) || fp="$CADDY_CMD"
     "$fp" php-cli "$1" --version --allow-root 2>/dev/null | sed -nE 's/^WP-CLI ([0-9]+\.[0-9]+[^ ]*).*/\1/p' | head -n 1
 }
 
-# Downloads the stable phar into $1 (a folder) as wp-cli.phar and checks it
-# against the published SHA-512 ($2 when the caller already has it).
+# Downloads release $2 into $1 (a folder) as wp-cli.phar and checks it
+# against the SHA-512 published with that release.
 wp_cli_fetch_release() {
-    local dir="$1" want="${2:-}" got
-    [ -n "$want" ] || want=$(wp_cli_release_sha512)
-    if [ -z "$want" ]; then
-        echo "   - ❌ Could not read WP-CLI's published checksum." >&2
-        return 1
-    fi
-    if ! curl -fsSL "$WP_CLI_RELEASE_URL" -o "$dir/wp-cli.phar"; then
-        echo "   - ❌ Could not download WP-CLI." >&2
+    local dir="$1" ver="$2" want got
+    local base="$WP_CLI_RELEASES_URL/download/v$ver/wp-cli-$ver.phar"
+    want=$(curl -fsSL --max-time 20 "$base.sha512" 2>/dev/null | awk 'NR == 1 { print $1 }')
+    case "$want" in
+        *[!0-9a-f]*|"") echo "   - ❌ Could not read the checksum published with WP-CLI $ver." >&2; return 1 ;;
+    esac
+    [ "${#want}" -eq 128 ] || { echo "   - ❌ Could not read the checksum published with WP-CLI $ver." >&2; return 1; }
+    if ! curl -fsSL "$base" -o "$dir/wp-cli.phar"; then
+        echo "   - ❌ Could not download WP-CLI $ver." >&2
         return 1
     fi
     got=$(cove_sha512 "$dir/wp-cli.phar")
     if [ "$got" != "$want" ]; then
-        # The phar and its checksum are two downloads: a release landing in
-        # between fails this too, and a second try gets a matching pair.
-        echo "   - ❌ WP-CLI's download did not match its published checksum; not installing it. Try again in a minute." >&2
+        echo "   - ❌ WP-CLI $ver's download did not match its published checksum; not installing it." >&2
         return 1
     fi
     wp_file_is_php "$dir/wp-cli.phar" || { echo "   - ❌ The WP-CLI download is not a PHP phar." >&2; return 1; }
@@ -424,21 +429,27 @@ wp_cli_install_phar() {
 
 # cove install on Linux.
 install_wp_cli_release() {
-    local dir rc
+    local dir rc ver
+    ver=$(wp_cli_latest_version)
+    if [ -z "$ver" ]; then
+        echo "   - ❌ Could not find WP-CLI's latest release on GitHub." >&2
+        return 1
+    fi
     dir=$(mktemp -d "${TMPDIR:-/tmp}/cove-wp-cli-XXXXXX") || return 1
-    wp_cli_fetch_release "$dir" && wp_cli_install_phar "$dir/wp-cli.phar"
+    wp_cli_fetch_release "$dir" "$ver" && wp_cli_install_phar "$dir/wp-cli.phar"
     rc=$?
     rm -rf "$dir"
+    [ "$rc" -eq 0 ] && echo "   - WP-CLI $ver"
     return $rc
 }
 
 # post-upgrade: keep WP-CLI on its latest stable release. On Linux, a phar
 # Cove installed (/usr/local/bin/wp, a file rather than a link) is replaced
-# when the published stable phar differs and reports a newer version; one
-# that is newer (a nightly) or that Cove didn't put there is left alone. It
-# costs one 130-byte request when nothing changed. On macOS WP-CLI is
-# Homebrew's, which Cove doesn't upgrade for you; it says when one is out.
-# Returns 0 only when it replaced the phar.
+# when a newer stable release is out; one that is already as new or newer
+# (a nightly) or that Cove didn't put there is left alone. When nothing
+# changed this costs one request to GitHub and one `wp --version`. On macOS
+# WP-CLI is Homebrew's, which Cove doesn't upgrade for you; it says when one
+# is out. Returns 0 only when it replaced the phar.
 wp_cli_upgrade_to_latest() {
     if [ "$OS" = "macos" ]; then
         if [ -n "$MAC_BREW" ] && "$MAC_BREW" outdated --quiet wp-cli 2>/dev/null | grep -qx 'wp-cli'; then
@@ -446,21 +457,21 @@ wp_cli_upgrade_to_latest() {
         fi
         return 1
     fi
-    local wp=/usr/local/bin/wp want have new dir
+    local wp=/usr/local/bin/wp latest have dir
     [ -f "$wp" ] && [ ! -L "$wp" ] && wp_file_is_php "$wp" || return 1
-    want=$(wp_cli_release_sha512)
-    [ -n "$want" ] || return 1
-    [ "$(cove_sha512 "$wp")" = "$want" ] && return 1
+    latest=$(wp_cli_latest_version)
+    [ -n "$latest" ] || return 1
     have=$(wp_cli_phar_version "$wp")
+    # sort -V puts 3.0.0 before 3.0.0-alpha-…, so a nightly of the release
+    # itself counts as newer and stays. Unknown = replace.
+    if [ -n "$have" ] && [ "$(printf '%s\n%s\n' "$have" "$latest" | sort -V | tail -n 1)" = "$have" ]; then
+        return 1
+    fi
     dir=$(mktemp -d "${TMPDIR:-/tmp}/cove-wp-cli-XXXXXX") || return 1
-    if ! wp_cli_fetch_release "$dir" "$want"; then
+    if ! wp_cli_fetch_release "$dir" "$latest"; then
         rm -rf "$dir"; return 1
     fi
-    new=$(wp_cli_phar_version "$dir/wp-cli.phar")
-    if [ -z "$new" ] || { [ -n "$have" ] && [ "$(printf '%s\n%s\n' "$have" "$new" | sort -V | tail -n 1)" = "$have" ]; }; then
-        rm -rf "$dir"; return 1
-    fi
-    echo "   - Updating WP-CLI ${have:-(unknown version)} to $new..."
+    echo "   - Updating WP-CLI ${have:-(unknown version)} to $latest..."
     wp_cli_install_phar "$dir/wp-cli.phar"
     local rc=$?
     rm -rf "$dir"

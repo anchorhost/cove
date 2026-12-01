@@ -36,8 +36,9 @@ cove_wp() {
     wp_cmd=$(get_wp_cmd "$site_dir")
     cd "$public_dir" || exit 1
     # WP-CLI 2.12's own php-cli-tools prints about 50 "Deprecated: Using null
-    # as an array offset … Colors.php" lines per command on PHP 8.5, fixed
-    # upstream but not in a stable release yet. Only stderr goes through the
+    # as an array offset … Colors.php" lines per command on PHP 8.5 (fixed in
+    # WP-CLI 3.0, which cove upgrade installs on Linux; Homebrew's may lag).
+    # Only stderr goes through the
     # filter, which drops just those (Colors.php inside WP-CLI's phar) and
     # passes everything else line by line. Not all of WP-CLI's phar: code
     # run by `wp eval` reports itself as Eval_Command.php in there too.
