@@ -508,19 +508,18 @@ cove_install() {
     # above provide WordPress's required extensions to FrankenPHP.
 
     # Mailpit - Email testing tool.
-    # On macOS we use the Homebrew formula. On Linux we use the upstream
-    # installer because mailpit isn't packaged in apt/dnf.
-    # Why: the upstream installer hardcodes /usr/local/bin, which doesn't
-    # exist on a fresh Apple Silicon Mac (Homebrew lives at /opt/homebrew).
+    # On macOS we use the Homebrew formula. On Linux, where apt and dnf don't
+    # package it, Cove installs its pinned release into /usr/local/bin after
+    # checking the download's SHA-256 (install_mailpit_release in main).
     if [ "$OS" == "macos" ]; then
         install_dependency "mailpit" "mailpit" "" "" ""
     elif ! command -v mailpit &> /dev/null; then
         gum style --border normal --margin "1" --padding "1 2" --border-foreground 212 "Installing Dependency: mailpit"
-        echo "   - Using the official Mailpit installer..."
-        if run_installer_script https://raw.githubusercontent.com/axllent/mailpit/develop/install.sh; then
-            echo "✅ Mailpit installed successfully."
+        echo "   - Downloading Mailpit $MAILPIT_VERSION and checking its checksum..."
+        if install_mailpit_release; then
+            echo "✅ Mailpit $MAILPIT_VERSION installed."
         else
-            gum style --foreground red "❌ The Mailpit download script failed."
+            gum style --foreground red "❌ Installing Mailpit failed."
             exit 1
         fi
     else

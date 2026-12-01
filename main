@@ -200,6 +200,13 @@ WHOOPS_VERSION="2.18.0"
 # compares the two to decide which sites need the plugin re-pushed on upgrade.
 # Bump whenever the mu-plugin code changes so existing sites pick it up.
 MU_PLUGIN_VERSION="0.8.0"
+# Mailpit on Linux: this release, checked against these SHA-256s before it is
+# installed (macOS uses Homebrew's). Mailpit publishes no checksum file; the
+# values are GitHub's own asset digests. Bumped at release time (see the
+# dev-cove skill); post-upgrade brings an older Cove-installed copy up to it.
+MAILPIT_VERSION="1.34.1"
+MAILPIT_SHA256_LINUX_AMD64="018fb5d931f8d3725ea46839622fcb89ab2440a104186c7f410a74ada04895cc"
+MAILPIT_SHA256_LINUX_ARM64="0561a0dd94fa42836854c10eaadce02d176e8ff0cbfb556243d92ccc5dbf473b"
 # Version of the menu bar companion apps (menubar/, embedded at compile
 # time): the macOS app under Sources/ and the Linux tray under Linux/ share
 # this one number. Bump whenever anything under menubar/ changes — post-upgrade
@@ -302,6 +309,60 @@ run_installer_script() {
     local rc=$?
     rm -f "$script"
     return $rc
+}
+
+# Mailpit on Linux: the pinned release (MAILPIT_VERSION) into /usr/local/bin,
+# where its own installer put it, but only after the tarball matches its
+# pinned SHA-256. Mailpit's install.sh fetched whatever was latest, from its
+# develop branch, with nothing checked.
+install_mailpit_release() {
+    local asset want dir got
+    case "$(uname -m)" in
+        x86_64|amd64)  asset="mailpit-linux-amd64.tar.gz"; want="$MAILPIT_SHA256_LINUX_AMD64" ;;
+        aarch64|arm64) asset="mailpit-linux-arm64.tar.gz"; want="$MAILPIT_SHA256_LINUX_ARM64" ;;
+        *) echo "   - ❌ Cove has no Mailpit release pinned for $(uname -m)." >&2; return 1 ;;
+    esac
+    dir=$(mktemp -d "${TMPDIR:-/tmp}/cove-mailpit-XXXXXX") || return 1
+    if ! curl -fsSL "https://github.com/axllent/mailpit/releases/download/v$MAILPIT_VERSION/$asset" -o "$dir/$asset"; then
+        echo "   - ❌ Could not download Mailpit $MAILPIT_VERSION." >&2
+        rm -rf "$dir"; return 1
+    fi
+    got=$(cove_sha256 "$dir/$asset")
+    if [ "$got" != "$want" ]; then
+        echo "   - ❌ Mailpit $MAILPIT_VERSION's download did not match its checksum (got ${got:-none}); not installing it." >&2
+        rm -rf "$dir"; return 1
+    fi
+    if ! tar -xzf "$dir/$asset" -C "$dir" mailpit 2>/dev/null || [ ! -s "$dir/mailpit" ]; then
+        echo "   - ❌ Could not unpack Mailpit $MAILPIT_VERSION." >&2
+        rm -rf "$dir"; return 1
+    fi
+    # A new file renamed into place: a running Mailpit keeps its old inode.
+    $SUDO_CMD mkdir -p /usr/local/bin \
+        && $SUDO_CMD install -m 755 "$dir/mailpit" /usr/local/bin/mailpit.new \
+        && $SUDO_CMD mv -f /usr/local/bin/mailpit.new /usr/local/bin/mailpit
+    local rc=$?
+    rm -rf "$dir"
+    return $rc
+}
+
+# The version a mailpit binary reports ("<path> v1.34.1 compiled with …";
+# it names itself as it was run, so a full path comes first).
+mailpit_binary_version() {
+    "$1" version 2>/dev/null | sed -nE 's/^.*mailpit v([0-9]+(\.[0-9]+)+).*/\1/p' | head -n 1
+}
+
+# post-upgrade on Linux: a Mailpit Cove installed (/usr/local/bin) that is
+# older than the pin is replaced. A newer one, or one from anywhere else (a
+# distribution package, a hand install elsewhere on PATH), is left alone.
+# Returns 0 only when it replaced the binary.
+mailpit_upgrade_to_pin() {
+    [ "$OS" = "linux" ] && [ -x /usr/local/bin/mailpit ] || return 1
+    local have
+    have=$(mailpit_binary_version /usr/local/bin/mailpit)
+    [ -n "$have" ] && [ "$have" != "$MAILPIT_VERSION" ] || return 1
+    [ "$(printf '%s\n%s\n' "$have" "$MAILPIT_VERSION" | sort -V | head -n 1)" = "$have" ] || return 1
+    echo "   - Updating Mailpit $have to $MAILPIT_VERSION..."
+    install_mailpit_release
 }
 
 # Reads a directive from ~/Cove/php.ini (last-wins, ini-style), trims
@@ -20853,6 +20914,9 @@ main() {
                 echo "   - Restarting MariaDB to apply collation defaults..."
                 restart_mariadb_service &>/dev/null || true
             fi
+            # Linux: Cove's pinned Mailpit, when the one it installed is older.
+            # The service restart just below picks the new binary up.
+            mailpit_upgrade_to_pin || true
             # Orphan-clearing mailpit runner + throttled KeepAlive. Safe to
             # re-run: rewrites the unit and restarts mailpit once.
             install_mailpit_service
