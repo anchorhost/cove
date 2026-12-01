@@ -312,8 +312,9 @@ cove_health() {
 
     # --- Network exposure ---------------------------------------------------
     # What another machine on the network reaches, tried from this machine's
-    # own addresses: Caddy listens on every interface, and the site,
-    # dashboard, and proxy blocks must answer 403 there; Mailpit and MariaDB
+    # own addresses: Caddy listens on every interface (on loopback only with
+    # COVE_LOOPBACK_ONLY), and the site, dashboard, and proxy blocks must
+    # answer 403 there or not at all; Mailpit and MariaDB
     # listen on loopback and must not answer at all. Then what has been
     # opened on purpose (LAN sites, Tailscale, share tunnels).
     echo ""
@@ -362,6 +363,13 @@ cove_health() {
         else
             echo "  ℹ️  Tailscale: sites and mail are shared with your tailnet"
         fi
+    fi
+    if cove_loopback_only; then
+        echo "  ℹ️  Loopback only (COVE_LOOPBACK_ONLY): ports $HTTP_PORT and $HTTPS_PORT listen on this machine alone"
+    elif cove_loopback_only_ignored; then
+        echo "  ⚠️  COVE_LOOPBACK_ONLY is set but not applied: on macOS it needs ports above 1023"
+        echo "     Fix: cove ports   (or remove the setting from ~/Cove/config)"
+        warn=$((warn+1))
     fi
     local lan_sites=""
     for s in "$SITES_DIR"/*.localhost; do
