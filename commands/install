@@ -526,9 +526,24 @@ cove_install() {
         echo "✅ Mailpit is already installed."
     fi
 
-    # WP-CLI - WordPress command line tool
-    # Not in default Linux repos, so we use the phar download as fallback
-    install_dependency "wp" "wp-cli" "" "" "https://raw.githubusercontent.com/wp-cli/builds/gh-pages/phar/wp-cli.phar"
+    # WP-CLI - WordPress command line tool. Homebrew's on macOS. On Linux,
+    # where it isn't packaged, the latest stable phar, checked against its
+    # published SHA-512 (install_wp_cli_release in main); cove upgrade keeps
+    # it current. A wp already on PATH is left as it is.
+    if [ "$OS" == "macos" ]; then
+        install_dependency "wp" "wp-cli" "" "" ""
+    elif ! command -v wp &> /dev/null; then
+        gum style --border normal --margin "1" --padding "1 2" --border-foreground 212 "Installing Dependency: wp-cli"
+        echo "   - Downloading WP-CLI and checking its checksum..."
+        if install_wp_cli_release; then
+            echo "✅ WP-CLI installed."
+        else
+            gum style --foreground red "❌ Installing WP-CLI failed."
+            exit 1
+        fi
+    else
+        echo "✅ wp is already installed."
+    fi
 
     # --- Directory and Service Setup (Copied from original file) ---
     echo "📁 Creating Cove directory structure..."
