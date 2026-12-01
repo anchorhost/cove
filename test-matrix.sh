@@ -305,6 +305,9 @@ LOGINREWRITE
         # that fails still leaves home/siteurl set, then fails the import.
         if cx "$c" bash -s <<'IMPORT'
 fail() { echo "import: $*" >&2; exit 1; }
+# Cove puts /usr/local/bin (and friends) at the front of PATH when they are
+# missing, as they are for root on RHEL; list them so the shims stay first.
+export PATH="/usr/local/bin:/usr/local/sbin:$HOME/.local/bin:$PATH"
 d=$(mktemp -d); real_wp=$(command -v wp) || fail "no wp"
 mkdir -p "$d/bin" "$d/srfail" "$d/pack"
 printf '#!/bin/sh\necho "broken php" >&2\nexit 1\n' > "$d/bin/php"
@@ -338,6 +341,9 @@ IMPORT
         # kept), and the refusals (both flags, a site that doesn't exist).
         if cx "$c" bash -s <<'PULL'
 fail() { echo "pull: $*" >&2; exit 1; }
+# Cove puts /usr/local/bin (and friends) at the front of PATH when they are
+# missing, as they are for root on RHEL; list them so the shims stay first.
+export PATH="/usr/local/bin:/usr/local/sbin:$HOME/.local/bin:$PATH"
 d=$(mktemp -d); mkdir -p "$d/bin"
 cat > "$d/bin/ssh" <<'SSH'
 #!/bin/bash
@@ -528,7 +534,22 @@ LARAVELCHECK
 fail() { echo "logrotate: $*" >&2; exit 1; }
 L=/root/Cove/Logs; CF=/root/Cove/Caddyfile
 size() { stat -c%s "$1" 2>/dev/null || echo 0; }
-up() { [ "$(curl -sk -o /dev/null -w '%{http_code}' --max-time 20 https://alpha.localhost/)" = 200 ] || fail "alpha not answering after $1"; }
+# A reload can be a full restart now (APCu's serializer limit), so give
+# the site a moment, and say when it needed one: a site down for longer
+# than that after `cove log rotate access` is a failure.
+up() {
+    local i code first=""
+    for i in $(seq 1 15); do
+        code=$(curl -sk -o /dev/null -w '%{http_code}' --max-time 20 https://alpha.localhost/)
+        [ -n "$first" ] || first="$code"
+        if [ "$code" = 200 ]; then
+            [ "$i" -eq 1 ] || echo "logrotate: note: alpha answered after $1 only on try $i (first answer $first)" >&2
+            return 0
+        fi
+        sleep 2
+    done
+    fail "alpha not answering after $1 (answers $first … $code): $(tail -n 5 /tmp/lr.log 2>/dev/null)"
+}
 waitfor() { local i; for i in $(seq 1 24); do eval "$1" && return 0; sleep 5; done; return 1; }
 cove log rotate | grep -q "Cove's own logs" || fail "status"
 head -c 2000000 /dev/urandom | base64 > "$L/errors.log"
@@ -543,15 +564,15 @@ cove log rotate services 1 >/dev/null || fail "services 1"
 head -c 2000000 /dev/urandom | base64 >> "$L/caddy-process.log"
 waitfor '[ "$(size "$L/caddy-process.log")" -lt 1048576 ]' || fail "the watchdog did not trim caddy-process.log"
 cove log rotate services default >/dev/null || fail "services default"
-cove log rotate access 5 --keep=2 --days=3 >/dev/null || fail "access 5"
+cove log rotate access 5 --keep=2 --days=3 >/tmp/lr.log 2>&1 || fail "access 5"
 grep -q 'roll_size 5MiB' "$CF" || fail "no roll_size"
 grep -q 'roll_keep 2' "$CF" || fail "no roll_keep"
 grep -q 'roll_keep_for 72h' "$CF" || fail "no roll_keep_for"
 up "access 5"
-cove log rotate access off >/dev/null || fail "access off"
+cove log rotate access off >/tmp/lr.log 2>&1 || fail "access off"
 grep -q roll_disabled "$CF" || fail "no roll_disabled"
 up "access off"
-cove log rotate access default >/dev/null || fail "access default"
+cove log rotate access default >/tmp/lr.log 2>&1 || fail "access default"
 if grep -q 'roll_' "$CF"; then fail "roll settings left after access default"; fi
 up "access default"
 exit 0
