@@ -219,14 +219,7 @@ cove ports --http 8090 --https 8453     # switch to alternatives
 cove ports --dry-run                    # preview the effect of a port change
 ```
 
-For local listeners that must coexist with another service on the same port
-but a different interface, set `COVE_LOOPBACK_ONLY='true'` in `~/Cove/config`,
-then run `cove reload`. This opts the generated HTTP and HTTPS listeners into
-`127.0.0.1` and `::1`; it does not move another service's listeners. The default
-binding behaviour is unchanged. Sites shared with `cove tailscale` keep
-listening on every interface, so they still reach your tailnet. On Linux,
-binding ports 80/443 still requires FrankenPHP's bind capability, configured
-by the installer.
+To share ports 80 and 443 with another service that listens on a different address (Tailscale Serve on your tailnet address, for example), set `COVE_LOOPBACK_ONLY='true'` in `~/Cove/config` and run `cove reload`. Cove's HTTP and HTTPS listeners then take `127.0.0.1` and `::1` only (just `127.0.0.1` when IPv6 is off), and the other service keeps its own address. Sites shared with `cove tailscale` and `cove lan` still listen on every address, so they stay reachable. On macOS this needs ports above 1023 (`cove ports`): Cove runs its web server as you there, and macOS gives ports below 1024 to an unprivileged process only on every address. Off by default, and nothing changes until you set it.
 
 When the HTTPS port changes, Cove walks every WordPress site under `~/Cove/Sites/` and runs `wp search-replace` to rewrite stored URLs (siteurl, home, serialized content, custom mappings) so existing sites keep working on the new port. A Laravel site's `APP_URL` moves too (and `VITE_REVERB_PORT`, ready for the front end's next build) unless it was set to another address; plain sites need nothing.
 
