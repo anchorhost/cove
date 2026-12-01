@@ -4916,20 +4916,53 @@ cove_respawn_caddy() {
     return "$rc"
 }
 
-# Opt-in loopback listeners let local HTTPS coexist with services bound only
-# to another interface (for example, a VPN HTTPS endpoint). Defaults unchanged.
-# Caddy's automatic HTTP redirects copy each HTTPS block's bind, so the
-# Tailscale blocks below would open port 80 on every interface: they are
-# turned off, and cove_caddy_loopback_http_redirect does that job on loopback.
+# COVE_LOOPBACK_ONLY='true' in ~/Cove/config (#10): Cove's HTTP and HTTPS
+# listeners on loopback only, so it can share ports 80 and 443 with a service
+# bound to another address (Tailscale Serve on the tailnet IP). Off by
+# default, and the Caddyfile is unchanged then.
+#
+# Not on macOS while Cove is on ports below 1024: Caddy runs as you there, and
+# macOS lets an unprivileged process take those ports only on the wildcard
+# address, so a loopback bind would stop the whole server.
+cove_loopback_only() {
+    [ "$(config_get COVE_LOOPBACK_ONLY)" = true ] || return 1
+    [ "$OS" = macos ] && { [ "$HTTP_PORT" -lt 1024 ] || [ "$HTTPS_PORT" -lt 1024 ]; } && return 1
+    return 0
+}
+
+# Set but not applied (macOS on ports below 1024): say so instead of
+# leaving the setting silently ignored.
+cove_loopback_only_ignored() {
+    [ "$(config_get COVE_LOOPBACK_ONLY)" = true ] && ! cove_loopback_only
+}
+
+# True when loopback has an IPv6 address. With IPv6 turned off, a bind to
+# ::1 or [::] fails and stops the whole server, so those are left out.
+cove_has_ipv6_loopback() {
+    if [ -r /proc/net/if_inet6 ]; then
+        grep -q '^00000000000000000000000000000001 ' /proc/net/if_inet6
+    elif [ "$OS" = macos ]; then
+        ifconfig lo0 2>/dev/null | grep -q 'inet6 ::1 '
+    else
+        return 1
+    fi
+}
+
+# Global options. Caddy's automatic HTTP redirects copy each HTTPS block's
+# bind, so the Tailscale blocks would open port 80 on every interface: they
+# are turned off, and cove_caddy_loopback_http_redirect does that job on
+# loopback.
 cove_caddy_loopback_bind() {
-    [ "$(config_get COVE_LOOPBACK_ONLY)" = true ] || return 0
-    printf '    default_bind 127.0.0.1 ::1\n    auto_https disable_redirects'
+    cove_loopback_only || return 0
+    local addrs="127.0.0.1"
+    cove_has_ipv6_loopback && addrs="$addrs ::1"
+    printf '    default_bind %s\n    auto_https disable_redirects' "$addrs"
 }
 
 # Caddy's automatic HTTP redirect server does not inherit default_bind.
 # Declare it explicitly so HTTP stays on loopback as well as HTTPS.
 cove_caddy_loopback_http_redirect() {
-    [ "$(config_get COVE_LOOPBACK_ONLY)" = true ] || return 0
+    cove_loopback_only || return 0
     printf 'http:// {\n    redir https://{host}%s{uri} permanent\n}\n' "$(https_port_suffix)"
 }
 
@@ -4937,8 +4970,12 @@ cove_caddy_loopback_http_redirect() {
 # option: each refuses addresses outside the tailnet itself. tcp4/tcp6 keeps
 # the IPv4 and IPv6 wildcards from colliding on the same port.
 cove_caddy_tailscale_bind() {
-    [ "$(config_get COVE_LOOPBACK_ONLY)" = true ] || return 0
-    echo "    bind tcp4/0.0.0.0 tcp6/[::]"
+    cove_loopback_only || return 0
+    if cove_has_ipv6_loopback; then
+        echo "    bind tcp4/0.0.0.0 tcp6/[::]"
+    else
+        echo "    bind tcp4/0.0.0.0"
+    fi
 }
 
 regenerate_caddyfile() {
@@ -4970,6 +5007,10 @@ regenerate_caddyfile() {
     local loopback_bind
     loopback_bind=$(cove_caddy_loopback_bind)
     [ -z "$loopback_bind" ] || port_directives+="$loopback_bind"$'\n'
+    if cove_loopback_only_ignored; then
+        echo "⚠️  COVE_LOOPBACK_ONLY is set but not applied: on macOS, Cove can't listen on loopback only"
+        echo "   while it uses ports below 1024 ($HTTP_PORT/$HTTPS_PORT). Pick higher ones with: cove ports"
+    fi
 
     # Disable opcache_reset in the web SAPI. Plugins (Site Kit, Redirection)
     # call it from upgrader_process_complete; under ZTS that restart races
