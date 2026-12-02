@@ -1,6 +1,8 @@
 # Changelog
 
-## [Unreleased]
+## [2.7] - 2026-12-01
+
+Refreshing a local copy gets quicker: `cove pull --db-only` brings down just the database and `--files-only` just the files. On Linux, Cove now keeps WP-CLI on its latest release (WP-CLI 3.0 to start) and installs a pinned, checksum-verified Mailpit, and a new opt-in setting lets Cove share ports 80 and 443 with Tailscale Serve. `cove import` and `cove pull` now rewrite URLs on Arch, and FrankenPHP no longer crashes on `phpinfo()` after a few reloads.
 
 ### ✨ New Features
 
@@ -10,7 +12,7 @@
 
 ### 🛠️ Improvements & Changes
 
-* **Cove keeps WP-CLI up to date:** on Linux, `cove install` downloaded WP-CLI's phar once, unchecked, and nothing ever updated it. It now installs the latest stable release from WP-CLI's GitHub releases, checked against the SHA-512 published with it, and every `cove upgrade` replaces an older one when a newer stable release is out (one request to GitHub when nothing changed). That brings existing installs to WP-CLI 3.0. A newer WP-CLI than the stable one, such as a nightly, or a `wp` that Cove didn't install, is left alone. On macOS WP-CLI comes from Homebrew, and the upgrade says when `brew upgrade wp-cli` has a newer one.
+* **Cove keeps WP-CLI up to date:** on Linux, `cove install` downloaded WP-CLI's phar once, unchecked, and nothing ever updated it. It now installs the latest stable release from WP-CLI's GitHub releases, checked against the SHA-512 published with it, and every `cove upgrade` replaces an older one when a newer stable release is out (one request to GitHub when nothing changed). That brings existing installs to WP-CLI 3.0. WP-CLI 3.0's `wp db export` finds `mysqldump` with `which`, which minimal Rocky and Arch installs don't have, so Cove installs it there; if `wp db export` still fails in a backup, pull or push, the database is exported through WordPress instead. A newer WP-CLI than the stable one, such as a nightly, or a `wp` that Cove didn't install, is left alone. On macOS WP-CLI comes from Homebrew, and the upgrade says when `brew upgrade wp-cli` has a newer one.
 
 ### 🔒 Security & Bug Fixes
 
