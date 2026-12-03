@@ -161,6 +161,21 @@ cove_rename() {
             echo "   - Dropping old database '$old_db_name'..."
             MYSQL_PWD="$DB_PASSWORD" mysql -u "$DB_USER" -e "DROP DATABASE IF EXISTS \`$old_db_name\`;"
         fi
+    elif site_is_laravel_native "$new_site_dir"; then
+        # A Go or Rust app's: the same, through DATABASE_URL.
+        source_config
+        local old_native_db
+        old_native_db=$(laravel_native_cove_db "$new_site_dir" "$old_name")
+        if ! laravel_take_database "$new_site_dir" "$old_name" "$new_name" >/dev/null; then
+            gum style --foreground red "❌ Error: Failed to copy the site's database. Aborting; old database left intact."
+            _cove_rename_abort
+        fi
+        laravel_retarget "$new_site_dir" "$old_name" "$new_name" "$old_site_dir" || \
+            gum style --foreground yellow "⚠️  Could not update APP_URL in .env; verify it under the new name."
+        if [ -n "$old_native_db" ]; then
+            echo "   - Dropping old database '${old_native_db#* }'..."
+            cove_server_db_drop "${old_native_db%% *}" "${old_native_db#* }"
+        fi
     elif site_is_laravel "$new_site_dir"; then
         # A Laravel site's database follows the name only when it is the one
         # Cove made: copied, .env pointed at the copy, then the old one dropped.

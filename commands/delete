@@ -90,6 +90,18 @@ cove_delete() {
                 exit 1
             fi
         fi
+    elif site_is_laravel_native "$site_dir"; then
+        # Only the database Cove made for it (laravel_native_cove_db).
+        local db_name server
+        read -r server db_name <<< "$(laravel_native_cove_db "$site_dir" "$site_name")"
+        if [ -n "$db_name" ]; then
+            echo "🗄️ Deleting database: $db_name"
+            if { [ "$server" = "pgsql" ] && ! ensure_postgres >/dev/null; } || ! cove_server_db_drop "$server" "$db_name"; then
+                laravel_workers_release "$site_name"
+                gum style --foreground red "❌ Error: Could not delete the database '$db_name', so the site stays as it is." "Is $([ "$server" = pgsql ] && echo PostgreSQL || echo MariaDB) running? See: cove status"
+                exit 1
+            fi
+        fi
     elif site_is_laravel "$site_dir"; then
         # Only the database Cove made for the site: one .env was pointed at
         # by hand may be shared, or someone else's.

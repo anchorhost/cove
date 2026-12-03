@@ -140,6 +140,11 @@ snapshot_create() {
             fi
             rm -f "$dest/.dump-err"
             chmod 600 "$dest/db.sql"
+        elif site_is_laravel_native "$site_dir"; then
+            # A Go or Rust app's SQLite file is in the folder; a server's
+            # database isn't in snapshots yet.
+            laravel_native_cove_db "$site_dir" "$site_name" >/dev/null && \
+                echo "   ⚠️  This app's database is on Cove's $(laravel_native_cove_db "$site_dir" "$site_name" | awk '{print ($1 == "pgsql" ? "PostgreSQL" : "MariaDB")}'), which snapshots of a Laravel for Go or Rust app don't hold yet: the snapshot has the files only." >&2
         else
             case "$(laravel_env_get "$site_dir" DB_CONNECTION)" in
                 mysql|mariadb|pgsql) echo "   ⚠️  .env names a database Cove didn't make for this site, so the snapshot holds the files only." >&2 ;;

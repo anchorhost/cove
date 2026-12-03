@@ -9,7 +9,7 @@ cove_add() {
 
     if [ -z "$site_name" ]; then
         gum style --foreground red "❌ Error: A site name is required."
-        echo "Usage: cove add <name> [type] [--plain] [--minn[=<zip>]] [--wp-version=<ver>] [--php=<ver>] [--multisite[=subdomain]] [--database=sqlite|mysql|mariadb|pgsql] [--from=<folder, git URL or archive>] [--branch=<name>] [--seed] [--no-reload]"
+        echo "Usage: cove add <name> [type] [--plain] [--minn[=<zip>]] [--wp-version=<ver>] [--php=<ver>] [--multisite[=subdomain]] [--database=sqlite|mysql|mariadb|pgsql] [--go|--rust] [--from=<folder, git URL or archive>] [--branch=<name>] [--seed] [--no-reload]"
         echo "See: cove add --help"
         exit 1
     fi
@@ -41,11 +41,11 @@ cove_add() {
     local php_pin=""
     local multisite_mode=""
     local database=""
-    local from="" branch="" seed=false
+    local from="" branch="" seed=false lang=""
     shift
     # Value flags take --flag=value or --flag value. An unknown flag stops
     # here: dropped silently, `--from ~/app` (no =) built a blank app.
-    local usage="Usage: cove add <name> [type] [--plain] [--minn[=<zip>]] [--wp-version=<ver>] [--php=<ver>] [--multisite[=subdomain]] [--database=sqlite|mysql|mariadb|pgsql] [--from=<folder, git URL or archive>] [--branch=<name>] [--seed] [--no-reload]   (cove add --help)"
+    local usage="Usage: cove add <name> [type] [--plain] [--minn[=<zip>]] [--wp-version=<ver>] [--php=<ver>] [--multisite[=subdomain]] [--database=sqlite|mysql|mariadb|pgsql] [--go|--rust] [--from=<folder, git URL or archive>] [--branch=<name>] [--seed] [--no-reload]   (cove add --help)"
     local arg val
     while [ $# -gt 0 ]; do
         arg="$1"; shift
@@ -79,6 +79,13 @@ cove_add() {
                             if [[ "$from" != /* ]] && [ -e "$caller_dir/$from" ]; then from="$caller_dir/$from"; fi ;;
             --branch=*)     branch="${arg#*=}" ;;
             --seed)         seed=true ;;
+            # Laravel for Go or Rust, with laravel: cove add myapp laravel --go
+            --go|--rust)
+                if [ -n "$lang" ] && [ "$lang" != "${arg#--}" ]; then
+                    gum style --foreground red "❌ Error: An app is either Go or Rust." "$usage"
+                    exit 1
+                fi
+                lang="${arg#--}" ;;
             -*)
                 gum style --foreground red "❌ Error: Unknown option '$arg'." "$usage"
                 exit 1 ;;
@@ -161,6 +168,23 @@ cove_add() {
     esac
     # Decided once the project is staged; nothing WordPress happens before.
     [ "$from_detect" = true ] && site_type="from"
+
+    # Laravel for Go or Rust is a new app from the Laravel CLI (laravel new
+    # --go|--rust), with no PHP to pin; an existing one can't come in yet.
+    local lang_name="Go"
+    [ "$lang" = "rust" ] && lang_name="Rust"
+    if [ -n "$lang" ]; then
+        if [ "$site_type" != "laravel" ]; then
+            gum style --foreground red "❌ Error: --$lang goes with laravel." "Try: cove add $site_name laravel --$lang"
+            exit 1
+        elif [ -n "$from" ]; then
+            gum style --foreground red "❌ Error: Cove can't bring in an existing Laravel for $lang_name app yet." "Make a new one: cove add $site_name laravel --$lang"
+            exit 1
+        elif [ -n "$php_pin" ]; then
+            gum style --foreground red "❌ Error: A Laravel for $lang_name app has no PHP to pin."
+            exit 1
+        fi
+    fi
 
     # A Laravel application is its own kind of site: no WordPress to pin,
     # network or hand to Minn Engine.
@@ -300,6 +324,10 @@ cove_add() {
         from_shown=$(cove_from_redact "$from")
         cove_from_stage "$site_name" "$from" "$branch" "$([ "$site_type" = plain ] && echo keep-deps)" || exit 1
         cove_from_check_names "$COVE_FROM_STAGE" "$from_shown" || exit 1
+        if site_is_laravel_native "$COVE_FROM_STAGE"; then
+            gum style --foreground red "❌ Error: $from_shown is a $(laravel_native_label "$COVE_FROM_STAGE") app, which Cove can't bring in yet." "Make a new one: cove add $site_name laravel --$(laravel_native_lang "$COVE_FROM_STAGE")"
+            exit 1
+        fi
         if [ "$from_detect" = true ]; then
             if site_is_laravel "$COVE_FROM_STAGE"; then site_type="laravel"; else site_type="plain"; fi
         fi
@@ -319,6 +347,8 @@ cove_add() {
 
     if [ "$minn" = true ]; then
         echo "➕ Creating Minn Engine site: $full_hostname"
+    elif [ -n "$lang" ]; then
+        echo "➕ Creating Laravel for $lang_name site: $full_hostname"
     elif [ "$site_type" == "plain" ] && [ -n "$from" ]; then
         echo "➕ Creating app site: $full_hostname"
     else
@@ -326,6 +356,8 @@ cove_add() {
     fi
     if [ "$site_type" == "laravel" ] && [ -n "$from" ]; then
         cove_add_laravel_from "$site_name" "$site_dir" "$from_shown" "$branch" "$database" "$php_pin" "$seed" || exit 1
+    elif [ "$site_type" == "laravel" ] && [ -n "$lang" ]; then
+        cove_add_laravel_native "$site_name" "$site_dir" "$lang" "$database" "$seed" || exit 1
     elif [ "$site_type" == "laravel" ]; then
         cove_add_laravel "$site_name" "$site_dir" "$database" "$php_pin" "$seed" || exit 1
     elif [ "$site_type" == "plain" ] && [ -n "$from" ]; then
@@ -540,6 +572,15 @@ PHP
         local next_line=""
         [ -n "$COVE_ADD_NEXT" ] && next_line="Next, in the site folder: $COVE_ADD_NEXT"
         gum style --border normal --margin "1" --padding "1 2" --border-foreground 212 "✅ App set up from $from_shown" "URL: $(url_for "$full_hostname")" "Folder: $site_dir" ${next_line:+"$next_line"} "${COVE_ADD_NOTES[@]}"
+    elif [ "$site_type" == "laravel" ] && [ -n "$lang" ]; then
+        local db_line="Database: SQLite, $([ "$lang" = go ] && echo storage/database.sqlite || echo storage/app/database.sqlite)" up_line
+        [ "$database" != "sqlite" ] && db_line="Database: $(cove_db_name "$site_name") on Cove's MariaDB ($database)"
+        [ "$database" = "pgsql" ] && db_line="Database: $(cove_db_name "$site_name") on Cove's PostgreSQL"
+        up_line="laravel dev is running it (server, queue worker, Vite) and rebuilds on save; its output: $site_dir/logs/laravel-dev.log"
+        if ! cove_wait_for_app "$site_name" 90; then
+            up_line="laravel dev is still building it; the page says so until it answers. Its output: $site_dir/logs/laravel-dev.log"
+        fi
+        gum style --border normal --margin "1" --padding "1 2" --border-foreground 212 "✅ Laravel for $lang_name $(laravel_native_version "$site_dir") Installed" "URL: $(url_for "$full_hostname")" "Folder: $site_dir" "$db_line" "$up_line" "Console commands: cove artisan $site_name <command> (or laravel <command> in the folder)" "Stop or start it: cove laravel $site_name dev off|on" "Mail goes to the app's log (MAIL_MAILER=log): Laravel for $lang_name has no SMTP mailer for Cove's mailbox."
     elif [ "$site_type" == "laravel" ]; then
         local db_line="Database: SQLite, database/database.sqlite"
         [ "$database" != "sqlite" ] && db_line="Database: $(cove_db_name "$site_name") on Cove's MariaDB ($database)"
@@ -682,6 +723,195 @@ cove_add_laravel() {
     # In place: the database is the site's now.
     COVE_NEW_DB=""
     rm -rf "$work"
+}
+
+# The tools a Laravel for Go or Rust app ($1 go|rust) is made and run with:
+# the Laravel CLI, Go 1.27+ or Rust 1.99+, and Node.js for Vite. Cove
+# doesn't install compilers; what's missing is listed with how to get it.
+cove_native_toolchain_check() {
+    local lang="$1" missing=() have
+    laravel_native_env
+    command -v laravel >/dev/null 2>&1 || missing+=("The Laravel CLI:  curl -fsSL https://laravel.com/install.sh | sh")
+    if [ "$lang" = "go" ]; then
+        have=$(go env GOVERSION 2>/dev/null | sed 's/^go//; s/[^0-9.].*//')
+        if [ -z "$have" ]; then
+            missing+=("Go 1.27 or later:  $([ "$OS" = macos ] && echo "brew install go" || echo "https://go.dev/doc/install")")
+        elif [ "$(printf '%s\n' 1.27 "$have" | sort -V | head -n 1)" != "1.27" ]; then
+            missing+=("Go 1.27 or later (this is $have):  $([ "$OS" = macos ] && echo "brew upgrade go" || echo "https://go.dev/doc/install")")
+        fi
+    else
+        have=$(rustc --version 2>/dev/null | awk '{print $2}')
+        if [ -z "$have" ] || ! command -v cargo >/dev/null 2>&1; then
+            missing+=("Rust 1.99 or later, with cargo:  curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh")
+        elif [ "$(printf '%s\n' 1.99 "${have%%-*}" | sort -V | head -n 1)" != "1.99" ]; then
+            missing+=("Rust 1.99 or later (this is $have):  rustup update")
+        fi
+    fi
+    if ! command -v node >/dev/null 2>&1 || ! command -v npm >/dev/null 2>&1; then
+        missing+=("Node.js LTS with npm, for Vite:  $([ "$OS" = macos ] && echo "brew install node" || echo "https://nodejs.org/en/download")")
+    fi
+    [ "${#missing[@]}" -eq 0 ] && return 0
+    gum style --foreground red "❌ Error: Laravel for $([ "$lang" = go ] && echo Go || echo Rust) needs tools this machine doesn't have yet:"
+    printf '   - %s\n' "${missing[@]}"
+    echo "   Then run cove add again."
+    return 1
+}
+
+# A value made safe inside a URL (a database password in DATABASE_URL).
+cove_url_encode() {
+    local s="$1" out="" c i
+    for ((i = 0; i < ${#s}; i++)); do
+        c="${s:i:1}"
+        case "$c" in
+            [a-zA-Z0-9._~-]) out="$out$c" ;;
+            *) out="$out$(printf '%%%02X' "'$c")" ;;
+        esac
+    done
+    echo "$out"
+}
+
+# Waits up to $2 seconds for a Go or Rust app ($1) to answer on its port.
+cove_wait_for_app() {
+    local port i
+    port=$(laravel_app_port "$1" peek) || return 1
+    for ((i = 0; i < $2; i++)); do
+        curl -s -o /dev/null --max-time 2 "http://127.0.0.1:$port/up" 2>/dev/null && return 0
+        sleep 1
+    done
+    return 1
+}
+
+# Creates a Laravel for Go or Rust app for `cove add <name> laravel --go|
+# --rust` with the Laravel CLI (laravel new --go|--rust: the skeleton, its
+# Go modules or crates, npm packages, .env and the app key), then Cove's
+# part. New apps talk to PostgreSQL; for SQLite (Cove's default, as for a PHP
+# app) or MariaDB/MySQL the driver is switched the way Laravel's docs say:
+# Go's in bootstrap/app.go (then go mod tidy), Rust's as a Cargo feature.
+# .env gets the https address, the database and a sender at the site's
+# name; the migrations run. Built under ~/Cove/cache and moved in whole,
+# then the site gets a port (app_port) and `laravel dev` starts, as the
+# site's dev worker. What the tools printed is in logs/laravel-setup.log.
+cove_add_laravel_native() {
+    local site_name="$1" site_dir="$2" lang="$3" database="$4" seed="$5"
+    local full_hostname="$site_name.localhost" db_name="" server="mariadb" url conn driver
+    [ "$database" = "pgsql" ] && server="pgsql"
+
+    cove_native_toolchain_check "$lang" || return 1
+
+    mkdir -p "$COVE_DIR/cache" || return 1
+    local work
+    work=$(mktemp -d "$COVE_DIR/cache/laravel-new-$site_name.XXXXXX") || return 1
+    COVE_NEW_WORK="$work"
+    local stage="$work/$site_name" log="$work/setup.log"
+
+    if [ "$database" != "sqlite" ]; then
+        source_config
+        db_name=$(cove_db_name "$site_name")
+        if ! cove_laravel_create_db "$db_name" "$server"; then
+            rm -rf "$work"
+            return 1
+        fi
+        COVE_NEW_DB="$server $db_name"
+    fi
+
+    # The database: its URL (and, for Rust, the connection's name) and the
+    # driver the app is built with.
+    case "$database" in
+        sqlite)
+            conn="sqlite" driver="sqlite"
+            if [ "$lang" = "go" ]; then url="sqlite:storage/database.sqlite"; else url="sqlite://storage/app/database.sqlite?mode=rwc"; fi ;;
+        pgsql)
+            conn="postgres" driver="postgres"
+            url="postgres://$(cove_url_encode "$(config_get PGSQL_USER)"):$(cove_url_encode "$(config_get PGSQL_PASSWORD)")@127.0.0.1:$(cove_pg_port)/$db_name" ;;
+        *)
+            # MariaDB's own SQL, unless MySQL was asked for by name.
+            conn="$( [ "$database" = mysql ] && echo mysql || echo mariadb )" driver="mysql"
+            url="$conn://$(cove_url_encode "$DB_USER"):$(cove_url_encode "$DB_PASSWORD")@127.0.0.1:3306/$db_name" ;;
+    esac
+
+    (
+        echo "Installing Laravel for $([ "$lang" = go ] && echo Go || echo Rust) (laravel new; a first build takes a minute or two)..."
+        if ! (cd "$work" && laravel new "$site_name" "--$lang" < /dev/null) > "$log" 2>&1 || [ "$(laravel_native_lang "$stage")" != "$lang" ]; then
+            echo "❌ Error: laravel new could not create the application:"
+            tail -n 15 "$log" | sed 's/^/   /'
+            exit 1
+        fi
+        cd "$stage" || exit 1
+
+        if [ "$driver" != "postgres" ]; then
+            echo "   - Switching the database driver to $driver..."
+            if [ "$lang" = "go" ]; then
+                if ! grep -q '"go.laravel.com/db/postgres"' bootstrap/app.go 2>/dev/null; then
+                    echo "❌ Error: bootstrap/app.go doesn't list the PostgreSQL driver where Cove expects it, so it can't switch to $driver."
+                    exit 1
+                fi
+                sed -i.cove-bak "s#\"go.laravel.com/db/postgres\"#\"go.laravel.com/db/$driver\"#; s#postgres\\.Driver#$driver.Driver#g" bootstrap/app.go && rm -f bootstrap/app.go.cove-bak
+                if ! go mod tidy >> "$log" 2>&1; then
+                    echo "❌ Error: go mod tidy failed after the driver switch:"
+                    tail -n 10 "$log" | sed 's/^/   /'
+                    exit 1
+                fi
+            else
+                if ! grep -q '"database-postgres"' Cargo.toml; then
+                    echo "❌ Error: Cargo.toml doesn't enable database-postgres where Cove expects it, so it can't switch to $driver."
+                    exit 1
+                fi
+                sed -i.cove-bak "s#\"database-postgres\"#\"database-$driver\"#" Cargo.toml && rm -f Cargo.toml.cove-bak
+            fi
+        fi
+
+        [ -f .env ] || cp .env.example .env
+        local set="{\"APP_URL\":$(cove_json_str "$(url_for "$full_hostname")"),\"DATABASE_URL\":$(cove_json_str "$url"),\"SERVER_HOST\":\"127.0.0.1\",\"MAIL_FROM_ADDRESS\":$(cove_json_str "hello@$full_hostname")"
+        [ "$lang" = "rust" ] && set="$set,\"DB_CONNECTION\":\"$conn\""
+        if ! COVE_ENV_SET="$set}" laravel_env_set "$stage/.env"; then
+            echo "❌ Error: Could not write the application's .env."
+            exit 1
+        fi
+        mkdir -p storage/app
+
+        echo "   - Running migrations..."
+        if ! laravel migrate --force --no-interaction < /dev/null >> "$log" 2>&1; then
+            echo "❌ Error: The migrations failed:"
+            tail -n 15 "$log" | sed 's/^/   /'
+            exit 1
+        fi
+        if [ "$seed" = true ]; then
+            echo "   - Seeding the database..."
+            laravel db:seed --force --no-interaction < /dev/null >> "$log" 2>&1 || echo "⚠️  The seeders failed; the app is installed. Run them with: cove artisan $site_name db:seed"
+        fi
+
+        printf '\n# Cove: this site'"'"'s own files (access logs, backups, settings)\n%s\n' "$(printf '/%s\n' $COVE_SITE_OWN)" >> .gitignore
+    )
+
+    if [ $? -ne 0 ] || ! site_is_laravel_native "$stage"; then
+        gum style --foreground red "❌ Laravel for $([ "$lang" = go ] && echo Go || echo Rust) installation failed. Please review the errors above."
+        echo "   - Cleaning up failed installation..."
+        [ -n "$db_name" ] && cove_server_db_drop "$server" "$db_name"
+        rm -rf "$work"
+        return 1
+    fi
+    if [ -d "$site_dir" ] && [ -z "$(ls -A "$site_dir" | grep -vx logs)" ]; then
+        rm -rf "$site_dir"
+    fi
+    if [ -e "$site_dir" ] || ! mv "$stage" "$site_dir"; then
+        gum style --foreground red "❌ Error: Could not move the application into $site_dir."
+        [ -n "$db_name" ] && cove_server_db_drop "$server" "$db_name"
+        rm -rf "$work"
+        return 1
+    fi
+    COVE_NEW_DB=""
+    mkdir -p "$site_dir/logs"
+    mv "$log" "$site_dir/logs/laravel-setup.log" 2>/dev/null
+    rm -rf "$work"
+
+    # Its port (laravel_dev_start writes it into .env too, so a laravel dev
+    # run by hand listens there), then laravel dev as the site's dev worker.
+    if ! laravel_app_port "$site_name" >/dev/null; then
+        gum style --foreground yellow "⚠️  No free port between 9100 and 9999 for the app; free one, then: cove laravel $site_name dev on"
+        return 0
+    fi
+    echo "dev" > "$site_dir/laravel_workers"
+    laravel_worker_start "$site_name" dev || gum style --foreground yellow "⚠️  laravel dev didn't start; see $site_dir/logs/laravel-dev.log, then: cove laravel $site_name dev on"
 }
 
 # The PDO driver a Laravel database needs, checked on the PHP the site will

@@ -4,7 +4,8 @@ cove_artisan() {
         echo "Usage: cove artisan <site> <artisan arguments…>"
         echo ""
         echo "Runs a Laravel site's artisan from anywhere, on the PHP the site serves"
-        echo "with. A --help after the site name is artisan's own."
+        echo "with. A --help after the site name is artisan's own. For a Laravel for Go"
+        echo "or Rust site, the app's own console commands, through the Laravel CLI."
         echo ""
         echo "Examples:"
         echo "  cove artisan myapp migrate"
@@ -24,6 +25,15 @@ cove_artisan() {
     fi
 
     local site_dir="$SITES_DIR/$site_name.localhost"
+    # A Go or Rust app's console commands: through the Laravel CLI (laravel
+    # migrate), or the app itself when that isn't installed.
+    if [ -d "$site_dir" ] && site_is_laravel_native "$site_dir"; then
+        cd "$site_dir" || exit 1
+        laravel_native_env
+        command -v laravel >/dev/null 2>&1 && exec laravel "$@"
+        [ "$(laravel_native_lang "$site_dir")" = go ] && exec go run . "$@"
+        exec cargo run --quiet -- "$@"
+    fi
     if [ ! -d "$site_dir" ] || ! site_is_laravel "$site_dir"; then
         site_not_found "$site_name" "Laravel"
     fi

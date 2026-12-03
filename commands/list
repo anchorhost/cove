@@ -94,8 +94,20 @@ cove_list() {
                 $public_path = $site_path . "/public";
                 // A Laravel site is its whole folder (the project), not just public/.
                 $is_laravel = is_file($site_path . "/artisan") && is_file($site_path . "/bootstrap/app.php") && is_file($public_path . "/index.php");
+                // Laravel for Go (go.laravel.com in go.mod) or Rust (laravel-rust in Cargo.toml).
+                $native = null; $native_version = null;
+                if (!$is_laravel) {
+                    $gomod = @file_get_contents($site_path . "/go.mod");
+                    $cargo = @file_get_contents($site_path . "/Cargo.toml");
+                    if ($gomod !== false && preg_match("/(^|\\s)go\\.laravel\\.com\\s+v(\\S+)/m", $gomod, $nm)) { $native = "Go"; $native_version = $nm[2]; }
+                    elseif ($cargo !== false && preg_match("/^laravel-rust\\s*=/m", $cargo)) {
+                        $native = "Rust";
+                        $lock = @file_get_contents($site_path . "/Cargo.lock");
+                        if ($lock !== false && preg_match("/name = \"laravel-rust\"\\nversion = \"([^\"]+)\"/", $lock, $nm)) $native_version = $nm[1];
+                    }
+                }
                 $laravel_head = $is_laravel ? @file_get_contents($site_path . "/vendor/laravel/framework/src/Illuminate/Foundation/Application.php", false, null, 0, 16384) : false;
-                $measured = $is_laravel ? $site_path : $public_path;
+                $measured = $is_laravel || $native ? $site_path : $public_path;
                 $size = $show_totals && is_dir($measured) ? formatSize(getDirectorySize($measured)) : null;
                 $version = wpVersion($public_path);
                 $status = $version !== null ? ($status_map[$version] ?? null) : null;
@@ -107,8 +119,8 @@ cove_list() {
                 $sites[] = [
                     "name" => str_replace(".localhost", "", $item),
                     "domain" => "https://" . $item . $port_suffix,
-                    "type" => file_exists($site_path . "/multisite") ? "Multisite" : ($is_minn ? "Minn" : ($is_laravel ? "Laravel" : (file_exists($site_path . "/public/wp-config.php") ? "WordPress" : "Plain"))),
-                    "laravel_version" => ($laravel_head !== false && preg_match("/const VERSION = \x27([^\x27]+)\x27/", $laravel_head, $lm)) ? $lm[1] : null,
+                    "type" => file_exists($site_path . "/multisite") ? "Multisite" : ($is_minn ? "Minn" : ($is_laravel ? "Laravel" : ($native ? "Laravel " . $native : (file_exists($site_path . "/public/wp-config.php") ? "WordPress" : "Plain")))),
+                    "laravel_version" => ($laravel_head !== false && preg_match("/const VERSION = \x27([^\x27]+)\x27/", $laravel_head, $lm)) ? $lm[1] : $native_version,
                     "minn_version" => ($minn_head !== false && preg_match("/MINN_ENGINE_VERSION\x27, \x27([^\x27]+)\x27/", $minn_head, $mm)) ? $mm[1] : null,
                     "size" => $size,
                     "size_bytes" => $show_totals && is_dir($measured) ? getDirectorySize($measured) : null,
@@ -124,7 +136,7 @@ cove_list() {
                     // Per-site PHP pin (`cove php`); "-" = Cove default PHP.
                     // The PHP the site runs on: a `cove php` pin, else the Cove default
                     // (this script runs under it, so PHP_VERSION is that).
-                    "php" => is_file($site_path . "/php_version") ? trim((string) @file_get_contents($site_path . "/php_version")) . " pin" : preg_replace("/^(\\d+\\.\\d+).*$/", "$1", PHP_VERSION),
+                    "php" => $native ? "-" : (is_file($site_path . "/php_version") ? trim((string) @file_get_contents($site_path . "/php_version")) . " pin" : preg_replace("/^(\\d+\\.\\d+).*$/", "$1", PHP_VERSION)),
                     "php_pinned" => is_file($site_path . "/php_version"),
                 ];
             }
@@ -161,7 +173,7 @@ cove_list() {
         // Sized from the content: versions run from "6.4" to "7.0-RC4 !".
         // The Version column: what the site runs, WordPress or Laravel or Minn.
         foreach ($sites as &$site) {
-            if ($site["type"] === "Laravel") $site["wp"] = $site["laravel_version"] ?? "-";
+            if (strpos($site["type"], "Laravel") === 0) $site["wp"] = $site["laravel_version"] ?? "-";
             elseif ($site["type"] === "Minn") $site["wp"] = $site["minn_version"] ?? "-";
         }
         unset($site);

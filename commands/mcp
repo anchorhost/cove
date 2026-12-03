@@ -500,6 +500,7 @@ function tools(): array {
                 'from' => ['type' => 'string', 'description' => 'Laravel or plain: an existing project to set up instead of a new one, a git URL (https://…, git@host:path), a folder (copied; the original is left alone) or an archive (.zip, .tar.gz, .tgz or .tar: a file or an https:// link). Not WordPress: that comes in with cove import.'],
                 'branch' => ['type' => 'string', 'description' => 'With a git URL in from: the branch or tag to check out.'],
                 'seed' => ['type' => 'boolean', 'description' => 'Laravel only: run the database seeders after the migrations.'],
+                'language' => ['type' => 'string', 'enum' => ['php', 'go', 'rust'], 'description' => 'Laravel only: php (the default), or go or rust for a new Laravel for Go or Laravel for Rust app, which laravel dev runs as its own server (cove laravel <site> dev). Needs the Laravel CLI, Go 1.27+ or Rust 1.99+, and Node.js on this machine.'],
                 'wp_version' => ['type' => 'string', 'description' => 'A WordPress version such as 6.8.3, or nightly. Default latest.'],
                 'php' => ['type' => 'string', 'description' => 'Pin an older PHP, e.g. 8.2. Default: the bundled PHP.'],
                 'multisite' => ['type' => 'string', 'enum' => ['subdirectory', 'subdomain'], 'description' => 'Install a multisite network instead of a single site.'],
@@ -783,6 +784,9 @@ function call_tool(string $name, array $a): array {
             elseif ($type === 'laravel') {
                 $args[] = 'laravel';
                 if (!empty($a['wp_version']) || !empty($a['multisite'])) throw new ToolError('wp_version and multisite are for WordPress sites.');
+                $language = (string) ($a['language'] ?? 'php');
+                if (!in_array($language, ['php', 'go', 'rust'], true)) throw new ToolError('language is php, go or rust.');
+                if ($language !== 'php') $args[] = '--' . $language;
                 if (!empty($a['database'])) {
                     if (!in_array($a['database'], ['sqlite', 'mysql', 'mariadb', 'pgsql'], true)) throw new ToolError('database is sqlite, mysql, mariadb or pgsql.');
                     $args[] = '--database=' . $a['database'];
@@ -798,6 +802,7 @@ function call_tool(string $name, array $a): array {
             elseif ($type !== 'wordpress') throw new ToolError("type is wordpress, laravel, plain or minn.");
             if ($type !== 'laravel' && $type !== 'plain' && !empty($a['from'])) throw new ToolError('from is for Laravel or plain sites.');
             if ($type !== 'laravel' && !empty($a['seed'])) throw new ToolError('seed is for Laravel sites.');
+            if ($type !== 'laravel' && !empty($a['language']) && $a['language'] !== 'php') throw new ToolError('language is for Laravel sites.');
             if ($type !== 'laravel' && !empty($a['database'])) throw new ToolError('database is for Laravel sites; WordPress always gets MariaDB.');
             if (!empty($a['wp_version'])) {
                 if (!preg_match('/^(latest|nightly|\d+\.\d+(\.\d+)?([-.][a-zA-Z0-9.]+)?)$/', (string) $a['wp_version'])) throw new ToolError('wp_version is a version such as 6.8.3, or latest or nightly.');

@@ -8,9 +8,19 @@
 # that should run and doesn't, so they come back after a crash or a reboot.
 # Each runs in a process group of its own, so stopping one takes the
 # children queue:listen spawns with it. Output goes to logs/laravel-<kind>.log.
+# A Laravel for Go or Rust site has one worker instead, dev: `laravel dev`,
+# which builds the app and runs its server (on the site's app_port, where
+# Caddy sends its requests), a queue worker and Vite, and rebuilds on every
+# save. It is on from the start.
 
 LARAVEL_RUN_DIR="$RUN_DIR/laravel"
-LARAVEL_WORKER_KINDS="queue schedule reverb"
+LARAVEL_WORKER_KINDS="queue schedule reverb dev"
+
+# The workers a site ($1) can have: dev for a Go or Rust app, the artisan
+# ones for a PHP app.
+laravel_site_worker_kinds() {
+    if site_is_laravel_native "$SITES_DIR/$1.localhost"; then echo "dev"; else echo "queue schedule reverb"; fi
+}
 
 # The artisan command a worker runs ($1 the kind), and its arguments ($2 the
 # site, for Reverb's port).
@@ -137,6 +147,14 @@ laravel_worker_pid() {
     pid=$(cat "$LARAVEL_RUN_DIR/$1-$2.pid" 2>/dev/null) || return 1
     [[ "$pid" =~ ^[0-9]+$ ]] || return 1
     args=$(ps -o args= -p "$pid" 2>/dev/null) || return 1
+    # dev's shell names the site folder last (see laravel_dev_start).
+    if [ "$2" = "dev" ]; then
+        case "$args" in
+            *" cove-laravel-dev $SITES_DIR/$1.localhost") echo "$pid" ;;
+            *) return 1 ;;
+        esac
+        return 0
+    fi
     # The site's own artisan, by its full path: another site's worker, or a
     # process that reused the pid, doesn't count.
     case "$args" in
@@ -178,6 +196,10 @@ laravel_worker_trim_log() {
 laravel_worker_start() {
     local site_name="$1" kind="$2" site_dir="$SITES_DIR/$1.localhost"
     laravel_worker_pid "$site_name" "$kind" >/dev/null && return 0
+    if [ "$kind" = "dev" ]; then
+        laravel_dev_start "$site_name"
+        return
+    fi
     site_is_laravel "$site_dir" || return 1
     write_php_tools || return 1
     mkdir -p "$LARAVEL_RUN_DIR" "$site_dir/logs" || return 1
@@ -192,6 +214,59 @@ laravel_worker_start() {
     )
 }
 
+# `laravel dev` for a Go or Rust app, from its folder, told its port and
+# loopback by the environment (which .env doesn't override), so it listens
+# where Caddy sends the site's requests. A shell of its own stays as the
+# group's leader, with the site folder as its last argument for
+# laravel_worker_pid to know it by. Without the Laravel CLI, the app's own
+# npm run dev, which laravel dev runs too.
+laravel_dev_start() {
+    local site_name="$1" site_dir="$SITES_DIR/$1.localhost" port i
+    site_is_laravel_native "$site_dir" || return 1
+    port=$(laravel_app_port "$site_name") || return 1
+    # What an earlier run left (it crashed, or was killed), then a moment
+    # for its port to come free.
+    laravel_dev_stragglers_stop "$site_dir"
+    for i in 1 2 3 4 5 6 7 8 9 10; do
+        (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null || break
+        sleep 0.5
+    done
+    # .env says the same, for a laravel dev run by hand (a clone's came over
+    # with its source's port).
+    if [ "$(laravel_env_get "$site_dir" SERVER_PORT)" != "$port" ]; then
+        COVE_ENV_SET="{\"SERVER_PORT\":\"$port\"}" laravel_env_set "$site_dir/.env" || true
+    fi
+    mkdir -p "$LARAVEL_RUN_DIR" "$site_dir/logs" || return 1
+    laravel_worker_trim_log "$site_dir/logs/laravel-dev.log"
+    (
+        cd "$site_dir" || exit 1
+        laravel_native_env
+        set -m
+        SERVER_HOST=127.0.0.1 SERVER_PORT="$port" \
+            nohup sh -c 'cd "$1" || exit 1; if command -v laravel >/dev/null 2>&1; then laravel dev; else npm run dev; fi; exit $?' cove-laravel-dev "$site_dir" >> "$site_dir/logs/laravel-dev.log" 2>&1 < /dev/null &
+        echo "$!" > "$LARAVEL_RUN_DIR/$site_name-dev.pid"
+    )
+}
+
+# The app's own builds still running from a site folder ($1) once its dev
+# group is gone: air (Go's rebuilder) starts each build in a process group
+# of its own, so a worker killed outright, or past its grace period, leaves
+# the server or the queue worker behind, holding the port or taking jobs.
+# They run by their full path in the folder (storage/framework/air*/main,
+# target/debug/<app>), which nothing else of Cove's does.
+laravel_dev_stragglers_stop() {
+    local pat pids i
+    pat="^$(printf '%s' "$1" | sed 's/[][\\.*^$+?(){}|]/\\&/g')/"
+    pids=$(pgrep -f "$pat" 2>/dev/null) || return 0
+    kill -TERM $pids 2>/dev/null
+    for i in 1 2 3 4 5 6 7 8 9 10; do
+        pgrep -f "$pat" >/dev/null 2>&1 || return 0
+        sleep 0.5
+    done
+    pids=$(pgrep -f "$pat" 2>/dev/null) && kill -KILL $pids 2>/dev/null
+    return 0
+}
+
 laravel_worker_stop() {
     local site_name="$1" kind="$2" pid i
     if pid=$(laravel_worker_pid "$site_name" "$kind"); then
@@ -204,6 +279,7 @@ laravel_worker_stop() {
         done
         kill -KILL -- "-$pid" 2>/dev/null
     fi
+    [ "$kind" = "dev" ] && laravel_dev_stragglers_stop "$SITES_DIR/$site_name.localhost"
     rm -f "$LARAVEL_RUN_DIR/$site_name-$kind.pid"
 }
 
@@ -301,7 +377,7 @@ laravel_users_run() {
 laravel_workers_json() {
     local site_name="$1" kind pid sep="" out
     out="{\"site\":\"$site_name\""
-    for kind in $LARAVEL_WORKER_KINDS; do
+    for kind in $(laravel_site_worker_kinds "$site_name"); do
         if [ "$kind" = "reverb" ] && ! laravel_reverb_available "$site_name" && ! laravel_worker_wanted "$site_name" reverb; then continue; fi
         pid=$(laravel_worker_pid "$site_name" "$kind") || pid=""
         out="$out,\"$kind\":{\"on\":$(laravel_worker_wanted "$site_name" "$kind" && echo true || echo false),\"running\":$([ -n "$pid" ] && echo true || echo false),\"pid\":${pid:-null}}"
@@ -348,7 +424,7 @@ cove_laravel() {
                 done
                 return 0 ;;
             -h|--help)
-                echo "Usage: cove laravel <site> [queue|schedule|reverb] [on|off] [--format=json]"
+                echo "Usage: cove laravel <site> [queue|schedule|reverb|dev] [on|off] [--format=json]"
                 echo "       cove laravel <site> reverb install"
                 echo "       cove laravel <site> users [--format=json]"
                 echo "       cove laravel <site> user add <email> [--name=<name>] [--password=<pw>]"
@@ -363,6 +439,10 @@ cove_laravel() {
                 echo "             with Reverb (install:broadcasting --reverb). It listens on a"
                 echo "             port of its own; browsers reach it at wss://<site>.localhost,"
                 echo "             through Caddy, and .env is set up for both."
+                echo "  dev        A Laravel for Go or Rust site's only worker, on from the start:"
+                echo "             laravel dev, which builds the app and runs its server (where"
+                echo "             Caddy sends the site's requests), a queue worker and Vite, and"
+                echo "             rebuilds when a file changes."
                 echo "A worker that is on keeps running: the watchdog starts it again after a"
                 echo "crash or a reboot. Its output goes to logs/laravel-<worker>.log in the site."
                 echo ""
@@ -398,10 +478,24 @@ cove_laravel() {
         echo "       cove laravel <site> user add <email> [--name=<name>] [--password=<password>]"
         exit 1
     fi
-    if ! validate_site_name "$site_name" || ! site_is_laravel "$SITES_DIR/$site_name.localhost"; then
+    if ! validate_site_name "$site_name" || { ! site_is_laravel "$SITES_DIR/$site_name.localhost" && ! site_is_laravel_native "$SITES_DIR/$site_name.localhost"; }; then
         site_not_found "$site_name" "Laravel"
     fi
-    local site_dir="$SITES_DIR/$site_name.localhost"
+    local site_dir="$SITES_DIR/$site_name.localhost" native=false
+    site_is_laravel_native "$site_dir" && native=true
+
+    # A Go or Rust app has the one worker, dev; users are a PHP app's.
+    if [ "$native" = true ] && [ -n "$kind" ]; then
+        case "$kind" in
+            dev|server) kind="dev" ;;
+            users|user)
+                gum style --foreground red "❌ Error: Cove lists and adds users only in a PHP Laravel app." "In $(laravel_native_label "$site_dir"), seed them or add a command: cove artisan $site_name list"
+                exit 1 ;;
+            *)
+                gum style --foreground red "❌ Error: $(laravel_native_label "$site_dir") has one worker, dev." "laravel dev runs its server, queue worker and Vite together: cove laravel $site_name dev on"
+                exit 1 ;;
+        esac
+    fi
 
     # "users add" means "user add"; anything else after "users" is a slip.
     if [ "$kind" = "users" ] && [ "$state" = "add" ]; then kind="user"; fi
@@ -448,7 +542,7 @@ cove_laravel() {
 
     if [ -n "$kind" ]; then
         case "$kind" in
-            queue|schedule|reverb) ;;
+            queue|schedule|reverb|dev) ;;
             scheduler) kind="schedule" ;;
             websockets|websocket) kind="reverb" ;;
             *) gum style --foreground red "❌ Error: Unknown worker '$kind'." "Use queue, schedule or reverb."; exit 1 ;;
@@ -463,6 +557,13 @@ cove_laravel() {
         case "$state" in
             on|start)
                 if [ "$kind" = "reverb" ]; then laravel_reverb_enable "$site_name" || exit 1; fi
+                # A Go or Rust app without a port yet (restored from a backup
+                # made elsewhere) gets one, and Caddy has to learn it.
+                local new_port=false
+                if [ "$kind" = "dev" ] && ! laravel_app_port "$site_name" peek >/dev/null; then
+                    laravel_app_port "$site_name" >/dev/null || { gum style --foreground red "❌ Error: No free port between 9100 and 9999 for the app."; exit 1; }
+                    new_port=true
+                fi
                 if [ "$built" = "pending" ]; then
                     echo "   - Building the front end with Reverb's settings…"
                     built=yes
@@ -472,6 +573,9 @@ cove_laravel() {
                 if ! laravel_worker_start "$site_name" "$kind"; then
                     gum style --foreground red "❌ Error: Could not start the $kind worker."
                     exit 1
+                fi
+                if [ "$new_port" = true ] && [ "$no_reload" = false ]; then
+                    cove_reload >/dev/null 2>&1 || gum style --foreground yellow "⚠️  Could not reload Caddy: run cove reload so https://$site_name.localhost reaches the app."
                 fi ;;
             off|stop)
                 laravel_worker_stop "$site_name" "$kind"
@@ -501,8 +605,12 @@ cove_laravel() {
         return
     fi
     local k pid line
-    echo "Laravel $(laravel_version "$site_dir") · $site_name.localhost"
-    for k in $LARAVEL_WORKER_KINDS; do
+    if [ "$native" = true ]; then
+        echo "$(laravel_native_label "$site_dir") $(laravel_native_version "$site_dir") · $site_name.localhost → 127.0.0.1:$(laravel_app_port "$site_name" peek)"
+    else
+        echo "Laravel $(laravel_version "$site_dir") · $site_name.localhost"
+    fi
+    for k in $(laravel_site_worker_kinds "$site_name"); do
         if [ "$k" = "reverb" ] && ! laravel_reverb_available "$site_name" && ! laravel_worker_wanted "$site_name" reverb; then continue; fi
         pid=$(laravel_worker_pid "$site_name" "$k") || pid=""
         if [ -n "$pid" ]; then line="running (pid $pid)"

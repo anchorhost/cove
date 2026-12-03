@@ -1,9 +1,9 @@
-# Laravel sites whose .env APP_URL is their own Cove address (on whatever
+# Laravel sites (PHP, Go or Rust) whose .env APP_URL is their own Cove address (on whatever
 # port), so it should follow a port change; one set by hand is left alone.
 laravel_sites_following_port() {
     local d name url
     for d in "$SITES_DIR"/*.localhost; do
-        site_is_laravel "$d" && [ -f "$d/.env" ] || continue
+        { site_is_laravel "$d" || site_is_laravel_native "$d"; } && [ -f "$d/.env" ] || continue
         name=$(basename "$d" .localhost)
         url=$(laravel_env_get "$d" APP_URL)
         [[ "$url" =~ ^https://$name\.localhost(:[0-9]+)?/?$ ]] && echo "$name"
@@ -24,7 +24,8 @@ update_laravel_site_urls_for_port_change() {
             rebuild="$rebuild $name"
         fi
         if COVE_ENV_SET="$set}" laravel_env_set "$d/.env"; then
-            laravel_artisan "$d" config:clear >/dev/null 2>&1 || true
+            # A Go or Rust app's laravel dev restarts on its own when .env changes.
+            site_is_laravel "$d" && { laravel_artisan "$d" config:clear >/dev/null 2>&1 || true; }
             echo "   • $name.localhost (Laravel): APP_URL → $(url_for "$name.localhost")"
         fi
     done

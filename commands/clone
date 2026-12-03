@@ -31,6 +31,8 @@ cove_copy_project() {
         [ -e "$entry" ] || [ -L "$entry" ] || continue
         name="${entry##*/}"
         case " $COVE_SITE_OWN .project.restoring .project.replaced " in *" $name "*) continue ;; esac
+        # A Rust app's build output (often gigabytes) is made again.
+        [ "$name" = "target" ] && [ "$(laravel_native_lang "$src")" = rust ] && continue
         cove_copy_tree "$entry" "$dst/$name" || return 1
     done
 }
@@ -76,6 +78,22 @@ cove_copy_database() {
 # Needs source_config.
 laravel_take_database() {
     local site_dir="$1" old_name="$2" new_name="$3" db new_db server
+    # A Go or Rust app names its database in DATABASE_URL; SQLite's file is
+    # inside the folder, so only a server's database needs copying.
+    if site_is_laravel_native "$site_dir"; then
+        read -r server db <<< "$(laravel_native_cove_db "$site_dir" "$old_name")"
+        [ -n "$db" ] || return 0
+        [ "$server" = "pgsql" ] && { ensure_postgres >&2 || return 1; }
+        new_db=$(cove_db_name "$new_name")
+        echo "   - Copying database '$db' to '$new_db'..." >&2
+        cove_copy_database "$db" "$new_db" "$server" || return 1
+        if ! laravel_native_point_db "$site_dir" "$new_db"; then
+            cove_server_db_drop "$server" "$new_db"
+            return 1
+        fi
+        echo "$new_db"
+        return 0
+    fi
     if db=$(laravel_cove_db "$site_dir" "$old_name"); then
         server=$(laravel_db_server "$site_dir")
         if [ "$server" = "pgsql" ]; then
@@ -192,7 +210,7 @@ cove_clone() {
 
     local is_wordpress=false is_laravel=false
     [ -f "$source_dir/public/wp-config.php" ] && is_wordpress=true
-    site_is_laravel "$source_dir" && is_laravel=true
+    { site_is_laravel "$source_dir" || site_is_laravel_native "$source_dir"; } && is_laravel=true
 
     # A WordPress source's database is the one its wp-config.php names (a
     # site added before 2.5 spells it with a trailing underscore). The
@@ -324,7 +342,13 @@ cove_clone() {
         fi
         laravel_retarget "$new_dir" "$source_name" "$new_name" "$source_dir" || \
             gum style --foreground yellow "⚠️  Could not update APP_URL in the clone's .env."
-        cove_clone_reverb "$new_dir" "$source_dir" "$new_name"
+        if site_is_laravel_native "$new_dir"; then
+            # A port of its own (app_port isn't copied) and its own laravel dev.
+            echo "dev" > "$new_dir/laravel_workers"
+            laravel_app_port "$new_name" >/dev/null && laravel_worker_start "$new_name" dev
+        else
+            cove_clone_reverb "$new_dir" "$source_dir" "$new_name"
+        fi
         # An SQLite file named by a full path outside the folder isn't copied.
         local sqlite_path
         sqlite_path=$(laravel_env_get "$new_dir" DB_DATABASE)

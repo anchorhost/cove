@@ -2434,7 +2434,7 @@ cove_redis_site_env() {
 # webroot Cove serves anyway. Cove's own files share that folder: these are
 # listed in the app's .gitignore, never copied by clone or snapshot, and
 # never replaced by a restore.
-COVE_SITE_OWN="logs private history php_version xdebug mappings public_mappings multisite twin tailscale_port lan_config laravel_workers reverb_port"
+COVE_SITE_OWN="logs private history php_version xdebug mappings public_mappings multisite twin tailscale_port lan_config laravel_workers reverb_port app_port"
 
 site_is_laravel() {
     [ -f "$1/artisan" ] && [ -f "$1/bootstrap/app.php" ] && [ -f "$1/public/index.php" ]
@@ -2444,7 +2444,101 @@ site_is_laravel() {
 # app, or any app `cove add --from` brought in (it leaves cove-from, where it
 # came from). Clone and snapshot copy all of such a folder.
 site_is_project() {
-    site_is_laravel "$1" || [ -f "$1/cove-from" ]
+    site_is_laravel "$1" || site_is_laravel_native "$1" || [ -f "$1/cove-from" ]
+}
+
+# Laravel for Go and Laravel for Rust (cove add <name> laravel --go|--rust):
+# no PHP at all. The app builds into a web server of its own, which `laravel
+# dev` runs (rebuilding on every save) on the site's app_port, and Caddy
+# hands the site's requests to it. Which one, by the framework the project
+# depends on: go.laravel.com in go.mod, laravel-rust in Cargo.toml.
+laravel_native_lang() {
+    if [ -f "$1/go.mod" ] && grep -qE '(^|[[:space:]])go\.laravel\.com[[:space:]]+v' "$1/go.mod" 2>/dev/null; then
+        echo go
+    elif [ -f "$1/Cargo.toml" ] && grep -qE '^laravel-rust[[:space:]]*=' "$1/Cargo.toml" 2>/dev/null; then
+        echo rust
+    else
+        return 1
+    fi
+}
+
+site_is_laravel_native() {
+    laravel_native_lang "$1" >/dev/null
+}
+
+# "Laravel for Go" or "Laravel for Rust", as Laravel names them.
+laravel_native_label() {
+    case "$(laravel_native_lang "$1")" in
+        go) echo "Laravel for Go" ;;
+        rust) echo "Laravel for Rust" ;;
+    esac
+}
+
+# The framework version a Go or Rust app builds with: go.laravel.com's in
+# go.mod, laravel-rust's in Cargo.lock (Cargo.toml has only a range).
+laravel_native_version() {
+    case "$(laravel_native_lang "$1")" in
+        go) sed -n 's/^[[:space:]]*\(require[[:space:]]\{1,\}\)\{0,1\}go\.laravel\.com[[:space:]]\{1,\}v\([^[:space:]]*\).*/\2/p' "$1/go.mod" | head -n 1 ;;
+        rust) awk '/^name = "laravel-rust"$/ { f = 1; next } f && /^version = / { gsub(/"/, "", $3); print $3; exit }' "$1/Cargo.lock" 2>/dev/null ;;
+    esac
+}
+
+# The local port a Go or Rust app listens on, kept in the site's app_port
+# (one of Cove's own files, so a clone gets a port of its own): the one it
+# has, else the first from 9100 up that no other site has and nothing
+# answers on. $2 "peek" only reads it.
+laravel_app_port() {
+    local site_dir="$SITES_DIR/$1.localhost" port taken
+    port=$(cat "$site_dir/app_port" 2>/dev/null)
+    if [[ "$port" =~ ^[0-9]+$ ]]; then echo "$port"; return 0; fi
+    [ "${2:-}" = peek ] && return 1
+    taken=$(cat "$SITES_DIR"/*.localhost/app_port 2>/dev/null)
+    for port in $(seq 9100 9999); do
+        printf '%s\n' "$taken" | grep -qx "$port" && continue
+        (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null && continue
+        echo "$port" > "$site_dir/app_port" || return 1
+        echo "$port"
+        return 0
+    done
+    return 1
+}
+
+# The environment a Go or Rust app's tools run in, wherever Cove runs from
+# (a terminal, the dashboard, the watchdog), exported into the calling
+# shell: PATH with the Laravel CLI's own folder, rustup's cargo, Go's usual
+# homes and a Node.js for Vite. The watchdog runs with the system's PATH and
+# none of the shell's settings, so a version manager's npm (mise, asdf, nvm)
+# would be missing and Go would fetch every module again into ~/go. So the
+# environment that last found npm (its PATH and Go's and Rust's own
+# locations) is kept in ~/Cove/laravel-native-env, and used where npm can't
+# be found otherwise. Call it in a subshell, or where changing PATH is fine.
+LARAVEL_NATIVE_VARS="GOPATH GOMODCACHE GOCACHE GOFLAGS GOPROXY GOTOOLCHAIN CARGO_HOME RUSTUP_HOME RUSTUP_TOOLCHAIN"
+laravel_native_env() {
+    local d p="$PATH" saved="$COVE_DIR/laravel-native-env" line k v out
+    for d in /usr/local/go/bin /opt/homebrew/bin /usr/local/bin "$HOME/go/bin" "$HOME/.cargo/bin" "$HOME/.laravel/bin"; do
+        [ -d "$d" ] || continue
+        case ":$p:" in *":$d:"*) ;; *) p="$d:$p" ;; esac
+    done
+    p=$(PATH="$p"; cove_find_node >/dev/null 2>&1; echo "$PATH")
+    if (PATH="$p"; command -v npm >/dev/null 2>&1); then
+        out="PATH=$p"
+        for k in $LARAVEL_NATIVE_VARS; do
+            [ -n "${!k:-}" ] && out="$out"$'\n'"$k=${!k}"
+        done
+        [ "$(cat "$saved" 2>/dev/null)" = "$out" ] || printf '%s\n' "$out" > "$saved" 2>/dev/null
+    elif [ -s "$saved" ]; then
+        while IFS= read -r line; do
+            k="${line%%=*}" v="${line#*=}"
+            case " PATH $LARAVEL_NATIVE_VARS " in *" $k "*) ;; *) continue ;; esac
+            if [ "$k" = "PATH" ]; then
+                p="$p:$v"
+            elif [ -z "${!k:-}" ]; then
+                export "$k=$v"
+            fi
+        done < "$saved"
+    fi
+    PATH="$p"
+    export PATH
 }
 
 # The Laravel version a site runs, read from the framework's own constant
@@ -2634,6 +2728,33 @@ cove_laravel_db_env() {
         pass=$(config_get PGSQL_PASSWORD)
     fi
     printf '"DB_HOST":"127.0.0.1","DB_PORT":"%s","DB_DATABASE":%s,"DB_USERNAME":%s,"DB_PASSWORD":%s' "$port" "$(cove_json_str "$2")" "$(cove_json_str "$user")" "$(cove_json_str "$pass")"
+}
+
+# The database Cove made for a Go or Rust app ($1 its folder, $2 the site):
+# "<server> <name>" when DATABASE_URL names a database on Cove's MariaDB or
+# PostgreSQL by the site's own name (cove_db_name). One pointed elsewhere by
+# hand isn't Cove's to copy or drop.
+laravel_native_cove_db() {
+    local url db server
+    url=$(laravel_env_get "$1" DATABASE_URL)
+    case "$url" in
+        postgres://*|postgresql://*) server=pgsql ;;
+        mysql://*|mariadb://*) server=mariadb ;;
+        *) return 1 ;;
+    esac
+    db="${url%%\?*}"
+    db="${db##*/}"
+    [ -n "$db" ] && [ "$db" = "$(cove_db_name "$2")" ] || return 1
+    echo "$server $db"
+}
+
+# A Go or Rust app's DATABASE_URL ($1 its folder) pointed at another
+# database ($2) on the same server, its options kept.
+laravel_native_point_db() {
+    local url base
+    url=$(laravel_env_get "$1" DATABASE_URL)
+    base="${url%%\?*}"
+    COVE_ENV_SET="{\"DATABASE_URL\":$(cove_json_str "${base%/*}/$2${url#"$base"}")}" laravel_env_set "$1/.env"
 }
 
 # Points a Laravel site's own settings at a new name after a clone, rename,
@@ -4106,10 +4227,12 @@ validate_site_name() {
     return 0
 }
 
-# A site's kind as people call it: Laravel, Minn, WordPress or plain.
+# A site's kind as people call it: Laravel (for PHP, Go or Rust), Minn,
+# WordPress or plain.
 site_kind_label() {
     local dir="$SITES_DIR/$1.localhost"
     if site_is_laravel "$dir"; then echo "Laravel"
+    elif site_is_laravel_native "$dir"; then laravel_native_label "$dir"
     elif site_is_minn "$dir/public"; then echo "Minn"
     elif [ -f "$dir/public/wp-config.php" ]; then echo "WordPress"
     else echo "plain"
@@ -4536,6 +4659,11 @@ prune_delete_tombstones() {
 emit_site_php_handler() {
     local site_path="$1" env_name="$2" env_value="$3"
     local ver handler open=""
+    # A Go or Rust app answers for itself, on its own port.
+    if site_is_laravel_native "$site_path"; then
+        emit_site_app_proxy "$site_path"
+        return 0
+    fi
     # The native pool for a pinned site or one with Xdebug on (site_fpm_key
     # only answers when the PHP, and for Xdebug its build, is there).
     ver=$(site_fpm_key "$site_path")
@@ -4559,6 +4687,27 @@ emit_site_php_handler() {
     if [ "$handler" != "php_server" ]; then
         echo "    file_server" >> "$CADDYFILE_PATH"
     fi
+}
+
+# A Laravel for Go or Rust site's requests, handed to the server `laravel
+# dev` runs on its app_port (static files too: the app serves its own
+# public/). While that server is down (stopped, or still building) the
+# browser gets a page that says so and how to start it, not a bare 502.
+emit_site_app_proxy() {
+    local site_path="$1" name port msg
+    name=$(basename "$site_path" .localhost)
+    msg="$(laravel_native_label "$site_path") app '$name' isn't answering. It may still be building; if it isn't running, start it with: cove laravel $name dev on (its output: $site_path/logs/laravel-dev.log)"
+    # No port yet (a site restored from a backup elsewhere): dev on gives it one.
+    if ! port=$(laravel_app_port "$name" peek); then
+        echo "    respond \"$msg\" 502" >> "$CADDYFILE_PATH"
+        return 0
+    fi
+    {
+        echo "    reverse_proxy 127.0.0.1:$port"
+        echo "    handle_errors 502 {"
+        echo "        respond \"$msg\" 502"
+        echo "    }"
+    } >> "$CADDYFILE_PATH"
 }
 
 # A Laravel site's Reverb (cove laravel <site> reverb on), when it is on:
@@ -5731,6 +5880,27 @@ function cove_site_is_laravel($site_path) {
     return is_file($site_path . '/artisan') && is_file($site_path . '/bootstrap/app.php') && is_file($site_path . '/public/index.php');
 }
 
+// A Laravel for Go or Rust app, as the CLI's laravel_native_lang knows it:
+// its language, the framework version it builds with, and the port
+// laravel dev serves it on. Null for any other site.
+function cove_site_laravel_native($site_path) {
+    $lang = null; $version = null;
+    $gomod = @file_get_contents($site_path . '/go.mod');
+    if ($gomod !== false && preg_match('/(^|\s)go\.laravel\.com\s+v(\S+)/m', $gomod, $m)) {
+        $lang = 'go'; $version = $m[2];
+    } else {
+        $cargo = @file_get_contents($site_path . '/Cargo.toml');
+        if ($cargo !== false && preg_match('/^laravel-rust\s*=/m', $cargo)) {
+            $lang = 'rust';
+            $lock = @file_get_contents($site_path . '/Cargo.lock');
+            if ($lock !== false && preg_match('/name = "laravel-rust"\nversion = "([^"]+)"/', $lock, $m)) $version = $m[1];
+        }
+    }
+    if ($lang === null) return null;
+    $port = trim((string) @file_get_contents($site_path . '/app_port'));
+    return ['lang' => $lang, 'version' => $version, 'port' => ctype_digit($port) ? (int) $port : null];
+}
+
 // A Laravel .env as key => value, quotes removed and nothing expanded:
 // enough for the keys the dashboard reads.
 function cove_laravel_env($site_path) {
@@ -6731,11 +6901,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'GET') {
                     $is_minn = cove_site_is_minn($site_path . '/public');
                     $is_wp = $is_minn || file_exists($site_path . '/public/wp-config.php');
                     $laravel = !$is_wp && cove_site_is_laravel($site_path) ? cove_laravel_facts($site_path, str_replace('.localhost', '', $item)) : null;
+                    $native = !$is_wp && !$laravel ? cove_site_laravel_native($site_path) : null;
 
                     $__f = $__facts[$item] ?? [];
                     $__f['visit'] = cove_last_visit($site_path . '/logs/caddy.log', $__f['visit'] ?? null);
                     $static_facts = null;
-                    if (!$is_wp && !$laravel) {
+                    if (!$is_wp && !$laravel && !$native) {
                         $pm = @filemtime($site_path . '/public') ?: 0;
                         if (($__f['static']['mtime'] ?? -1) !== $pm) $__f['static'] = cove_static_facts($site_path . '/public') + ['mtime' => $pm];
                         $static_facts = ['title' => $__f['static']['title'], 'files' => $__f['static']['files']];
@@ -6749,9 +6920,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'GET') {
                         'mappings' => $mappings_list,
                         'multisite' => $multisite_mode !== '' ? $multisite_mode : null,
                         'domain' => 'https://' . $item . $__cove_port_suffix,
-                        'type' => $is_minn ? 'Minn' : ($laravel ? 'Laravel' : (file_exists($site_path . "/public/wp-config.php") ? 'WordPress' : 'Plain')),
+                        'type' => $is_minn ? 'Minn' : ($laravel ? 'Laravel' : ($native ? ($native['lang'] === 'go' ? 'Laravel Go' : 'Laravel Rust') : (file_exists($site_path . "/public/wp-config.php") ? 'WordPress' : 'Plain'))),
                         // Laravel: {version, db (the connection), db_name}.
                         'laravel' => $laravel,
+                        // Laravel for Go or Rust: {lang, version, port}.
+                        'native' => $native,
                         // On a Minn site, the WordPress release the engine speaks.
                         'wp_version' => $wp_version,
                         'minn_version' => $is_minn ? cove_minn_version($site_path . '/public') : null,
@@ -12036,7 +12209,7 @@ $__cove_demo = file_exists(getenv('HOME') . '/Cove/demo') ? (trim((string) @file
                     { id: 'all', label: 'all', test: () => true },
                     { id: 'wp', label: 'wordpress', test: s => s.type === 'WordPress' },
                     { id: 'minn', label: 'minn', test: s => s.type === 'Minn' },
-                    { id: 'laravel', label: 'laravel', test: s => s.type === 'Laravel' },
+                    { id: 'laravel', label: 'laravel', test: s => s.type === 'Laravel' || this.isLaravelNative(s) },
                     { id: 'static', label: 'static', test: s => s.type === 'Plain' },
                     { id: 'pinned', label: 'pinned', test: s => this.isPinned(s.name) },
                     { id: 'attention', label: 'php errors', dot: 'danger', test: s => !!this.siteAttention(s) },
@@ -12071,9 +12244,13 @@ $__cove_demo = file_exists(getenv('HOME') . '/Cove/demo') ? (trim((string) @file
                 if (type === 'WordPress') return { cls: 'wp', pill: 'WP', name: 'WordPress', short: 'wp' };
                 if (type === 'Minn') return { cls: 'minn', pill: 'MINN', name: 'Minn Engine', short: 'minn' };
                 if (type === 'Laravel') return { cls: 'laravel', pill: 'LARAVEL', name: 'Laravel', short: 'laravel' };
+                if (type === 'Laravel Go') return { cls: 'laravel', pill: 'LARAVEL GO', name: 'Laravel for Go', short: 'laravel' };
+                if (type === 'Laravel Rust') return { cls: 'laravel', pill: 'LARAVEL RUST', name: 'Laravel for Rust', short: 'laravel' };
                 return { cls: 'static', pill: 'STATIC', name: 'static', short: 'static' };
             },
             isWpLike(site) { return !!site && (site.type === 'WordPress' || site.type === 'Minn'); },
+            // A Laravel for Go or Rust app: its own server, which laravel dev runs.
+            isLaravelNative(site) { return !!site && (site.type === 'Laravel Go' || site.type === 'Laravel Rust'); },
             // A one-time login: WordPress's admin, or a Laravel app's own users.
             canLogIn(site) { return this.isWpLike(site) || (!!site && site.type === 'Laravel'); },
 
@@ -12881,6 +13058,10 @@ $__cove_demo = file_exists(getenv('HOME') . '/Cove/demo') ? (trim((string) @file
                     const v = (site.laravel || {}).version;
                     return v ? '<span class="sl-ver" title="Laravel ' + esc(v) + '">' + esc(v) + '</span>' : '';
                 }
+                if (this.isLaravelNative(site)) {
+                    const v = (site.native || {}).version;
+                    return v ? '<span class="sl-ver" title="' + esc(this.siteTypeInfo(site.type).name + ' ' + v) + '">' + esc(v) + '</span>' : '';
+                }
                 if (site.type === 'Minn') {
                     if (!site.minn_version) return '';
                     return '<span class="sl-ver" title="Minn Engine ' + esc(site.minn_version) + (site.wp_version ? ', speaking WordPress ' + esc(site.wp_version) : '') + '">' + esc(site.minn_version) + '</span>';
@@ -12929,6 +13110,10 @@ $__cove_demo = file_exists(getenv('HOME') . '/Cove/demo') ? (trim((string) @file
                     const st = site.static || {};
                     const files = st.files ? '<span class="n">' + (st.files >= 5000 ? '5000+' : st.files) + ' file' + (st.files === 1 ? '' : 's') + '</span>' : '';
                     top = st.title ? '“' + esc(st.title) + '”' + (files ? ' <span class="n">·</span> ' + files : '') : (files || '<span class="n">static files</span>');
+                } else if (this.isLaravelNative(site)) {
+                    // Where laravel dev serves it; `cove laravel <site>` says whether it runs.
+                    const n = site.native || {};
+                    top = '<span class="n">laravel dev' + (n.port ? ' · port ' + esc(n.port) : '') + '</span>';
                 } else if (site.type === 'Laravel') {
                     // The database .env names; the kind column has the version.
                     const l = site.laravel || {};
@@ -13120,7 +13305,7 @@ $__cove_demo = file_exists(getenv('HOME') . '/Cove/demo') ? (trim((string) @file
                     { type: 'Minn', color: 'var(--minn)', chip: 'minn' },
                     { type: 'Laravel', color: 'var(--laravel)', chip: 'laravel' },
                     { type: 'Plain', color: 'var(--panel-border-strong)', chip: 'static' },
-                ].map(t => ({ ...t, n: sites.filter(s => s.type === t.type).length, b: sites.filter(s => s.type === t.type).reduce((x, s) => x + (s.size_bytes || 0), 0) })).filter(t => t.n);
+                ].map(t => ({ ...t, n: sites.filter(s => s.type === t.type || (t.type === 'Laravel' && this.isLaravelNative(s))).length, b: sites.filter(s => s.type === t.type || (t.type === 'Laravel' && this.isLaravelNative(s))).reduce((x, s) => x + (s.size_bytes || 0), 0) })).filter(t => t.n);
                 const typeName = (t) => esc(this.siteTypeInfo(t.type).name.toLowerCase());
                 $id('slTypeStack').innerHTML = sites.length ? types.map(t => '<i style="width:' + (t.n / sites.length * 100).toFixed(2) + '%;background:' + t.color + '" title="' + this.siteTypeInfo(t.type).name + ': ' + t.n + '"></i>').join('') : '';
                 $id('slTypeLegend').innerHTML = types.map(t => '<li><button type="button" data-chip-go="' + t.chip + '"><i style="background:' + t.color + '"></i>' + typeName(t) + ' ' + t.n + '</button></li>').join('');
@@ -20024,7 +20209,7 @@ show_general_help() {
     help_section "Laravel"
     help_cmd artisan "Runs a Laravel site's artisan from anywhere."
     help_cmd composer "Runs Composer in a site on the PHP the site serves with."
-    help_cmd laravel "Laravel users and workers: queue, scheduler, Reverb."
+    help_cmd laravel "Laravel users and workers: queue, scheduler, Reverb, dev (Go, Rust)."
     help_cmd postgres "Optional PostgreSQL server for Laravel sites."
     help_cmd redis "Optional Redis for Laravel caches, sessions and queues."
     echo ""
@@ -20186,7 +20371,8 @@ display_command_help() {
             echo "                   minn       WordPress with Minn Engine installed over it"
             echo "                              (WordPress's own files parked in wp-parked/)."
             echo "                   laravel    A new Laravel application. The site folder is the"
-            echo "                              project; its public/ is the webroot."
+            echo "                              project; its public/ is the webroot. With --go"
+            echo "                              or --rust, Laravel for Go or Rust instead."
             echo ""
             echo "Flags (a value flag takes --flag=value or --flag value; an unknown"
             echo "flag is an error):"
@@ -20216,6 +20402,16 @@ display_command_help() {
             echo "                 site folder is the project. Nothing in it is run."
             echo "                 WordPress from elsewhere comes in with 'cove import'."
             echo "  --branch=<b>   With a git URL: the branch or tag to check out."
+            echo "  --go, --rust   With laravel: a Laravel for Go or Laravel for Rust app,"
+            echo "                 made with the Laravel CLI (laravel new --go|--rust). It"
+            echo "                 builds into its own web server, which 'laravel dev' runs"
+            echo "                 on a port of the site's own (rebuilding on every save,"
+            echo "                 with a queue worker and Vite), and Caddy sends the site's"
+            echo "                 requests there; the watchdog keeps it running (see 'cove"
+            echo "                 laravel <site> dev'). Needs the Laravel CLI, Go 1.27+ or"
+            echo "                 Rust 1.99+, and Node.js; Cove says how to get what's"
+            echo "                 missing. --database works as for PHP; mail goes to the"
+            echo "                 app's log, as these frameworks have no SMTP mailer yet."
             echo "  --seed         Laravel: run the database seeders after the migrations."
             echo "  --no-reload    Don't reload Caddy afterwards (for scripts that add"
             echo "                 several sites and run 'cove reload' once)."
@@ -20231,6 +20427,8 @@ display_command_help() {
             echo "  cove add myapp laravel                 Laravel on SQLite."
             echo "  cove add myapp laravel --database=mysql  Laravel on Cove's MariaDB."
             echo "  cove add myapp laravel --database=pgsql  Laravel on PostgreSQL."
+            echo "  cove add myapp laravel --go            Laravel for Go on SQLite."
+            echo "  cove add myapp laravel --rust --database=mariadb  Laravel for Rust on MariaDB."
             echo "  cove add shop --from=git@github.com:acme/shop.git  An existing app, cloned."
             echo "  cove add shop --from=~/Herd/shop --seed  An existing app, copied, seeded."
             echo "  cove add tools --from=https://example.com/releases/tools.zip  An app from a release."
