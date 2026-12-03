@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+
+### ✨ New Features
+
+* **Laravel for Go and Laravel for Rust:** `cove add myapp laravel --go` or `--rust` makes a new app with the Laravel CLI (`laravel new --go|--rust`), on SQLite by default, or on Cove's MariaDB or PostgreSQL with `--database`. These apps don't run on PHP: each builds into a web server of its own. Cove gives the site a port, runs `laravel dev` there (the server, a queue worker and Vite, rebuilt on every save), and sends `https://myapp.localhost` to it through Caddy. Like a PHP app's workers, it runs as the site's `dev` worker (`cove laravel myapp dev on|off`), and the watchdog starts it again after a crash or a reboot. While the app is stopped or still building, the page says so and how to start it, instead of a bare 502. `cove artisan myapp migrate` runs the app's own commands through the Laravel CLI. Clone, rename, delete and snapshots work as for a PHP app, the database included (snapshots hold an SQLite database but not yet one on MariaDB or PostgreSQL). A clone gets a port of its own and leaves out a Rust app's `target/` build folder. `cove list` and the dashboard show them as Laravel Go and Laravel Rust, and the MCP `create_site` tool takes `language: go|rust`. Cove doesn't install compilers: it checks for the Laravel CLI, Go 1.27+ or Rust 1.99+, and Node.js, and says how to get what's missing. Both frameworks are in beta. Their mail goes to the app's log, as they have no SMTP mailer for Cove's mailbox yet, and an existing Go or Rust app can't come in with `--from` yet.
+
 ## [2.7] - 2026-12-01
 
 Refreshing a local copy gets quicker: `cove pull --db-only` brings down just the database and `--files-only` just the files. On Linux, Cove now keeps WP-CLI on its latest release (WP-CLI 3.0 to start) and installs a pinned, checksum-verified Mailpit, and a new opt-in setting lets Cove share ports 80 and 443 with Tailscale Serve. `cove import` and `cove pull` now rewrite URLs on Arch, and FrankenPHP no longer crashes on `phpinfo()` after a few reloads.
