@@ -260,6 +260,33 @@ cove_health() {
     done
     [ "$biglog" -eq 0 ] && echo "  ✅ logs within size limits"
 
+    # PHP memory_limit drift (e.g. Homebrew upgrades PHP to a new minor
+    # version and writes a fresh 128M php.ini while ~/Cove/php.ini is higher).
+    local cove_mem cove_mem_b
+    cove_mem=$(cove_ini_get memory_limit "")
+    cove_mem_b=$(cove_memory_to_bytes "$cove_mem")
+    if [ -n "$cove_mem" ] && [ "$cove_mem_b" -ne 0 ]; then
+        local seen_php="" drifted_php=0 php_p real_p pver pmem pmem_b pini
+        while IFS= read -r php_p; do
+            [ -z "$php_p" ] && continue
+            real_p=$(cove_memory_realpath "$php_p")
+            case ",$seen_php," in *",$real_p,"*) continue ;; esac
+            seen_php="$seen_php,$real_p"
+            pmem=$(cove_memory_php_probe "$php_p" 'echo ini_get("memory_limit");' | tail -1)
+            [ -z "$pmem" ] && continue
+            pmem_b=$(cove_memory_to_bytes "$pmem")
+            if [ "$pmem_b" -gt 0 ] && { [ "$cove_mem_b" -eq -1 ] || [ "$pmem_b" -lt "$cove_mem_b" ]; }; then
+                pver=$(cove_memory_php_probe "$php_p" 'echo PHP_VERSION;' | tail -1)
+                pini=$(cove_memory_ini_for "$php_p")
+                echo "  ⚠️  $php_p (${pver:-?}) has memory_limit = $pmem (Cove is $cove_mem; ini: ${pini:-<none>})"
+                echo "     Sync with: cove memory set $cove_mem"
+                drifted_php=$((drifted_php+1))
+                warn=$((warn+1))
+            fi
+        done < <(which -a php 2>/dev/null)
+        [ "$drifted_php" -eq 0 ] && [ -n "$seen_php" ] && echo "  ✅ PHP memory_limit aligned ($cove_mem)"
+    fi
+
     # Snapshots, backups, previews, and imports: the state Cove keeps
     # outside the site directories. Copy-on-write snapshots grow as their
     # sites change, and du counts every clone in full.
