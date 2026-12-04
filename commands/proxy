@@ -155,6 +155,7 @@ cove_proxy_list() {
             local domain=""
             local target=""
             local tls="internal"
+            local key value
 
             # Read the config file
             while IFS='=' read -r key value; do

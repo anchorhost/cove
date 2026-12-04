@@ -5484,6 +5484,7 @@ EOM
                 local proxy_domain=""
                 local proxy_target=""
                 local proxy_tls="internal"
+                local key value
 
                 # Read the config file
                 while IFS='=' read -r key value; do

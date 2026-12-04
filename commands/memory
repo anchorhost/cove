@@ -73,6 +73,22 @@ cove_memory_php_probe() {
     env -u PHPRC "$1" -r "$2" 2>/dev/null
 }
 
+# Converts a PHP shorthand memory size (e.g. 128M, 2G, -1) to bytes.
+# Prints -1 for unlimited; prints 0 for empty or unparseable input.
+cove_memory_to_bytes() {
+    local s="${1:-}" n suffix
+    s=$(printf '%s' "$s" | tr -d '[:space:]')
+    [ "$s" = "-1" ] && { echo -1; return; }
+    [[ "$s" =~ ^[0-9]+[KMGkmg]?$ ]] || { echo 0; return; }
+    n="${s%[KMGkmg]}"; suffix="${s#$n}"
+    case "$suffix" in
+        K|k) echo $((n * 1024)) ;;
+        M|m) echo $((n * 1024 * 1024)) ;;
+        G|g) echo $((n * 1024 * 1024 * 1024)) ;;
+        *)   echo "$n" ;;
+    esac
+}
+
 cove_memory_show() {
     gum style --foreground "212" --bold "PHP memory_limit audit"
     echo ""
@@ -157,10 +173,10 @@ cove_memory_show() {
 }
 
 cove_memory_set() {
-    local value="$1"
+    local target_value="$1"
     local auto_yes="${2:-false}"
 
-    if [ -z "$value" ]; then
+    if [ -z "$target_value" ]; then
         gum style --foreground red "❌ Missing value. Usage: cove memory set <value> (e.g. 2G)"
         exit 1
     fi
@@ -168,21 +184,21 @@ cove_memory_set() {
     # Non-interactive callers have no TTY; gum confirm aborts there. Auto-yes
     # so scripted fleet updates can bump every writable ini without hanging.
     [ -t 0 ] || auto_yes=true
-    if [ "$value" != "-1" ] && [[ ! "$value" =~ ^[0-9]+[KMG]?$ ]]; then
-        gum style --foreground red "❌ Invalid value '$value'. Use e.g. 512M, 2G, or -1 for unlimited."
+    if [ "$target_value" != "-1" ] && [[ ! "$target_value" =~ ^[0-9]+[KMG]?$ ]]; then
+        gum style --foreground red "❌ Invalid value '$target_value'. Use e.g. 512M, 2G, or -1 for unlimited."
         exit 1
     fi
 
     echo ""
-    gum style --foreground "212" --bold "Setting memory_limit = $value"
+    gum style --foreground "212" --bold "Setting memory_limit = $target_value"
     echo ""
 
     # 1) Cove CLI ini — source of truth for Cove
     echo "📁 Updating $PHP_INI_FILE"
     local k
     for k in memory_limit upload_max_filesize post_max_size; do
-        cove_ini_set "$k" "$value"
-        echo "   ✓ ${k} = ${value}"
+        cove_ini_set "$k" "$target_value"
+        echo "   ✓ ${k} = ${target_value}"
     done
 
     # 2) Regenerate Caddyfile so FrankenPHP web server picks up the new values
@@ -220,22 +236,22 @@ cove_memory_set() {
         echo "   • $ini (current: ${current:-unset})"
 
         if ! [ -w "$ini" ]; then
-            gum style --faint "     (not writable by this user — skipping. Run: sudo sed -i.bak -E 's|^[[:space:]]*memory_limit[[:space:]]*=.*|memory_limit = ${value}|' \"$ini\")"
+            gum style --faint "     (not writable by this user — skipping. Run: sudo sed -i.bak -E 's|^[[:space:]]*memory_limit[[:space:]]*=.*|memory_limit = ${target_value}|' \"$ini\")"
             continue
         fi
 
         local do_update=false
         if [ "$auto_yes" = true ]; then
             do_update=true
-        elif gum confirm "     Update this ini's memory_limit to ${value}?"; then
+        elif gum confirm "     Update this ini's memory_limit to ${target_value}?"; then
             do_update=true
         fi
 
-        if $do_update; then
+        if $do_update && [ -n "$target_value" ]; then
             if grep -qE "^[[:space:]]*memory_limit[[:space:]]*=" "$ini"; then
-                sed -i.bak -E "s|^[[:space:]]*memory_limit[[:space:]]*=.*|memory_limit = ${value}|" "$ini"
+                sed -i.bak -E "s|^[[:space:]]*memory_limit[[:space:]]*=.*|memory_limit = ${target_value}|" "$ini"
             else
-                echo "memory_limit = ${value}" >> "$ini"
+                echo "memory_limit = ${target_value}" >> "$ini"
             fi
             rm -f "${ini}.bak"
             gum style --foreground green "     ✓ Updated"
