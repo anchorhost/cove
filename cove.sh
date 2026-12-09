@@ -190,7 +190,7 @@ PHP_FPM_DIR="$COVE_DIR/php-fpm"  # generated php-fpm configs: <ver>/php-fpm.conf
 OPCACHE_EXCLUDE_FILE="$COVE_DIR/opcache-exclude.txt"  # cove opcache exclude
 
 PROTECTED_NAMES="cove"
-COVE_VERSION="2.7"
+COVE_VERSION="2.8"
 # Bundled Whoops release. Pinned here so cove install and cove upgrade deploy
 # the same version. 2.15.3 fatally broke under FrankenPHP's PHP 8.5 (web SAPI),
 # 500-ing every site via the auto_prepend bootstrap; 2.18.0 is compatible.
@@ -2434,7 +2434,7 @@ cove_redis_site_env() {
 # webroot Cove serves anyway. Cove's own files share that folder: these are
 # listed in the app's .gitignore, never copied by clone or snapshot, and
 # never replaced by a restore.
-COVE_SITE_OWN="logs private history php_version xdebug mappings multisite twin tailscale_port lan_config laravel_workers reverb_port"
+COVE_SITE_OWN="logs private history php_version xdebug mappings public_mappings multisite twin tailscale_port lan_config laravel_workers reverb_port app_port"
 
 site_is_laravel() {
     [ -f "$1/artisan" ] && [ -f "$1/bootstrap/app.php" ] && [ -f "$1/public/index.php" ]
@@ -2444,7 +2444,110 @@ site_is_laravel() {
 # app, or any app `cove add --from` brought in (it leaves cove-from, where it
 # came from). Clone and snapshot copy all of such a folder.
 site_is_project() {
-    site_is_laravel "$1" || [ -f "$1/cove-from" ]
+    site_is_laravel "$1" || site_is_laravel_native "$1" || [ -f "$1/cove-from" ]
+}
+
+# Laravel for Go and Laravel for Rust (cove add <name> laravel --go|--rust):
+# no PHP at all. The app builds into a web server of its own, which `laravel
+# dev` runs (rebuilding on every save) on the site's app_port, and Caddy
+# hands the site's requests to it. Which one, by the framework the project
+# depends on: go.laravel.com in go.mod, laravel-rust in Cargo.toml.
+laravel_native_lang() {
+    if [ -f "$1/go.mod" ] && grep -qE '(^|[[:space:]])go\.laravel\.com[[:space:]]+v' "$1/go.mod" 2>/dev/null; then
+        echo go
+    elif [ -f "$1/Cargo.toml" ] && grep -qE '^laravel-rust[[:space:]]*=' "$1/Cargo.toml" 2>/dev/null; then
+        echo rust
+    else
+        return 1
+    fi
+}
+
+site_is_laravel_native() {
+    laravel_native_lang "$1" >/dev/null
+}
+
+# "Laravel for Go" or "Laravel for Rust", as Laravel names them.
+laravel_native_label() {
+    case "$(laravel_native_lang "$1")" in
+        go) echo "Laravel for Go" ;;
+        rust) echo "Laravel for Rust" ;;
+    esac
+}
+
+# The framework version a Go or Rust app builds with: go.laravel.com's in
+# go.mod, laravel-rust's in Cargo.lock (Cargo.toml has only a range).
+laravel_native_version() {
+    case "$(laravel_native_lang "$1")" in
+        go) sed -n 's/^[[:space:]]*\(require[[:space:]]\{1,\}\)\{0,1\}go\.laravel\.com[[:space:]]\{1,\}v\([^[:space:]]*\).*/\2/p' "$1/go.mod" | head -n 1 ;;
+        rust) awk '/^name = "laravel-rust"$/ { f = 1; next } f && /^version = / { gsub(/"/, "", $3); print $3; exit }' "$1/Cargo.lock" 2>/dev/null ;;
+    esac
+}
+
+# Every internal port Cove has already assigned across sites (Go/Rust apps,
+# Reverb, Tailscale, LAN) plus Tailscale's fixed dashboard/mail/db ports.
+cove_taken_ports() {
+    printf '%s\n' 9900 9901 9902
+    cat "$SITES_DIR"/*.localhost/app_port "$SITES_DIR"/*.localhost/reverb_port "$SITES_DIR"/*.localhost/tailscale_port 2>/dev/null
+    sed -n 's/^port=//p' "$SITES_DIR"/*.localhost/lan_config 2>/dev/null
+    [ -f "$COVE_DIR/lan_ports" ] && cut -d'=' -f2 "$COVE_DIR/lan_ports" 2>/dev/null
+}
+
+# The local port a Go or Rust app listens on, kept in the site's app_port
+# (one of Cove's own files, so a clone gets a port of its own): the one it
+# has, else the first from 10100 up that no other site or service has and
+# nothing answers on. $2 "peek" only reads it.
+laravel_app_port() {
+    local site_dir="$SITES_DIR/$1.localhost" port taken
+    port=$(cat "$site_dir/app_port" 2>/dev/null)
+    if [[ "$port" =~ ^[0-9]+$ ]]; then echo "$port"; return 0; fi
+    [ "${2:-}" = peek ] && return 1
+    taken=$(cove_taken_ports)
+    for port in $(seq 10100 10999); do
+        printf '%s\n' "$taken" | grep -qx "$port" && continue
+        (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null && continue
+        echo "$port" > "$site_dir/app_port" || return 1
+        echo "$port"
+        return 0
+    done
+    return 1
+}
+
+# The environment a Go or Rust app's tools run in, wherever Cove runs from
+# (a terminal, the dashboard, the watchdog), exported into the calling
+# shell: PATH with the Laravel CLI's own folder, rustup's cargo, Go's usual
+# homes and a Node.js for Vite. The watchdog runs with the system's PATH and
+# none of the shell's settings, so a version manager's npm (mise, asdf, nvm)
+# would be missing and Go would fetch every module again into ~/go. So the
+# environment that last found npm (its PATH and Go's and Rust's own
+# locations) is kept in ~/Cove/laravel-native-env, and used where npm can't
+# be found otherwise. Call it in a subshell, or where changing PATH is fine.
+LARAVEL_NATIVE_VARS="GOPATH GOMODCACHE GOCACHE GOFLAGS GOPROXY GOTOOLCHAIN CARGO_HOME RUSTUP_HOME RUSTUP_TOOLCHAIN"
+laravel_native_env() {
+    local d p="$PATH" saved="$COVE_DIR/laravel-native-env" line k v out
+    for d in /usr/local/go/bin /opt/homebrew/bin /usr/local/bin "$HOME/go/bin" "$HOME/.cargo/bin" "$HOME/.laravel/bin"; do
+        [ -d "$d" ] || continue
+        case ":$p:" in *":$d:"*) ;; *) p="$d:$p" ;; esac
+    done
+    p=$(PATH="$p"; cove_find_node >/dev/null 2>&1; echo "$PATH")
+    if (PATH="$p"; command -v npm >/dev/null 2>&1); then
+        out="PATH=$p"
+        for k in $LARAVEL_NATIVE_VARS; do
+            [ -n "${!k:-}" ] && out="$out"$'\n'"$k=${!k}"
+        done
+        [ "$(cat "$saved" 2>/dev/null)" = "$out" ] || printf '%s\n' "$out" > "$saved" 2>/dev/null
+    elif [ -s "$saved" ]; then
+        while IFS= read -r line; do
+            k="${line%%=*}" v="${line#*=}"
+            case " PATH $LARAVEL_NATIVE_VARS " in *" $k "*) ;; *) continue ;; esac
+            if [ "$k" = "PATH" ]; then
+                p="$p:$v"
+            elif [ -z "${!k:-}" ]; then
+                export "$k=$v"
+            fi
+        done < "$saved"
+    fi
+    PATH="$p"
+    export PATH
 }
 
 # The Laravel version a site runs, read from the framework's own constant
@@ -2636,6 +2739,33 @@ cove_laravel_db_env() {
     printf '"DB_HOST":"127.0.0.1","DB_PORT":"%s","DB_DATABASE":%s,"DB_USERNAME":%s,"DB_PASSWORD":%s' "$port" "$(cove_json_str "$2")" "$(cove_json_str "$user")" "$(cove_json_str "$pass")"
 }
 
+# The database Cove made for a Go or Rust app ($1 its folder, $2 the site):
+# "<server> <name>" when DATABASE_URL names a database on Cove's MariaDB or
+# PostgreSQL by the site's own name (cove_db_name). One pointed elsewhere by
+# hand isn't Cove's to copy or drop.
+laravel_native_cove_db() {
+    local url db server
+    url=$(laravel_env_get "$1" DATABASE_URL)
+    case "$url" in
+        postgres://*|postgresql://*) server=pgsql ;;
+        mysql://*|mariadb://*) server=mariadb ;;
+        *) return 1 ;;
+    esac
+    db="${url%%\?*}"
+    db="${db##*/}"
+    [ -n "$db" ] && [ "$db" = "$(cove_db_name "$2")" ] || return 1
+    echo "$server $db"
+}
+
+# A Go or Rust app's DATABASE_URL ($1 its folder) pointed at another
+# database ($2) on the same server, its options kept.
+laravel_native_point_db() {
+    local url base
+    url=$(laravel_env_get "$1" DATABASE_URL)
+    base="${url%%\?*}"
+    COVE_ENV_SET="{\"DATABASE_URL\":$(cove_json_str "${base%/*}/$2${url#"$base"}")}" laravel_env_set "$1/.env"
+}
+
 # Points a Laravel site's own settings at a new name after a clone, rename,
 # import or restore: APP_URL and the sender address Cove set, when they still
 # name the old site, and given the old folder ($4), absolute paths into it.
@@ -2762,7 +2892,7 @@ cove_required_hosts() {
         # and no custom directive isn't a servable site (e.g. the
         # logs/-only skeleton left by a reload racing a delete) —
         # adding its hosts entry back would undo the delete's cleanup.
-        if [ ! -d "$site_path/public" ] && [ ! -f "$CUSTOM_CADDY_DIR/$host_site_name" ]; then
+        if [ ! -d "$site_path/public" ] && [ ! -f "$CUSTOM_CADDY_DIR/$host_site_name" ] && ! site_is_laravel_native "$site_path"; then
             continue
         fi
         # A folder name is a hostname only if it looks like one; any
@@ -2781,6 +2911,11 @@ cove_required_hosts() {
                 # loopback natively, so a "*.name" line would be inert
                 # — and would prompt for sudo on every reload.
                 if [ -n "$mapping" ] && [[ "$mapping" != \*.* ]]; then
+                    # Public previews resolve through their real DNS provider.
+                    # Keep the Caddy alias, but never shadow it with loopback.
+                    if [ -f "$site_path/public_mappings" ] && grep -Fixq -- "$mapping" "$site_path/public_mappings"; then
+                        continue
+                    fi
                     # Checked again on the way to a root-written
                     # file: the mappings file sits where a site's
                     # own PHP can rewrite it, and a line holding
@@ -4101,10 +4236,12 @@ validate_site_name() {
     return 0
 }
 
-# A site's kind as people call it: Laravel, Minn, WordPress or plain.
+# A site's kind as people call it: Laravel (for PHP, Go or Rust), Minn,
+# WordPress or plain.
 site_kind_label() {
     local dir="$SITES_DIR/$1.localhost"
     if site_is_laravel "$dir"; then echo "Laravel"
+    elif site_is_laravel_native "$dir"; then laravel_native_label "$dir"
     elif site_is_minn "$dir/public"; then echo "Minn"
     elif [ -f "$dir/public/wp-config.php" ]; then echo "WordPress"
     else echo "plain"
@@ -4514,7 +4651,7 @@ prune_delete_tombstones() {
     for ts in "$tombstone_dir"/*; do
         [ -e "$ts" ] || continue
         ts_site="$SITES_DIR/$(basename "$ts")"
-        if [ -d "$ts_site" ] && [ ! -d "$ts_site/public" ]; then
+        if [ -d "$ts_site" ] && [ ! -d "$ts_site/public" ] && ! site_is_laravel_native "$ts_site"; then
             rm -rf "$ts_site"
         fi
         rm -f "$ts"
@@ -4531,6 +4668,11 @@ prune_delete_tombstones() {
 emit_site_php_handler() {
     local site_path="$1" env_name="$2" env_value="$3"
     local ver handler open=""
+    # A Go or Rust app answers for itself, on its own port.
+    if site_is_laravel_native "$site_path"; then
+        emit_site_app_proxy "$site_path"
+        return 0
+    fi
     # The native pool for a pinned site or one with Xdebug on (site_fpm_key
     # only answers when the PHP, and for Xdebug its build, is there).
     ver=$(site_fpm_key "$site_path")
@@ -4554,6 +4696,27 @@ emit_site_php_handler() {
     if [ "$handler" != "php_server" ]; then
         echo "    file_server" >> "$CADDYFILE_PATH"
     fi
+}
+
+# A Laravel for Go or Rust site's requests, handed to the server `laravel
+# dev` runs on its app_port (static files too: the app serves its own
+# public/). While that server is down (stopped, or still building) the
+# browser gets a page that says so and how to start it, not a bare 502.
+emit_site_app_proxy() {
+    local site_path="$1" name port msg
+    name=$(basename "$site_path" .localhost)
+    msg="$(laravel_native_label "$site_path") app '$name' isn't answering. It may still be building; if it isn't running, start it with: cove laravel $name dev on (its output: $site_path/logs/laravel-dev.log)"
+    # No port yet (a site restored from a backup elsewhere): dev on gives it one.
+    if ! port=$(laravel_app_port "$name" peek); then
+        echo "    respond \"$msg\" 502" >> "$CADDYFILE_PATH"
+        return 0
+    fi
+    {
+        echo "    reverse_proxy 127.0.0.1:$port"
+        echo "    handle_errors 502 {"
+        echo "        respond \"$msg\" 502"
+        echo "    }"
+    } >> "$CADDYFILE_PATH"
 }
 
 # A Laravel site's Reverb (cove laravel <site> reverb on), when it is on:
@@ -5210,7 +5373,7 @@ EOM
                 # no custom directive. Notably the logs/-only skeleton Caddy
                 # re-creates when a reload races a delete — emitting a block
                 # for it would resurrect the deleted site on every reload.
-                if [ ! -d "$site_path/public" ] && [ ! -f "$CUSTOM_CADDY_DIR/$site_name" ]; then
+                if [ ! -d "$site_path/public" ] && [ ! -f "$CUSTOM_CADDY_DIR/$site_name" ] && ! site_is_laravel_native "$site_path"; then
                     continue
                 fi
 
@@ -5330,6 +5493,7 @@ EOM
                 local proxy_domain=""
                 local proxy_target=""
                 local proxy_tls="internal"
+                local key value
 
                 # Read the config file
                 while IFS='=' read -r key value; do
@@ -5363,7 +5527,8 @@ EOM
         echo "# --- Tailscale Port-Based Access ---" >> "$CADDYFILE_PATH"
         echo "" >> "$CADDYFILE_PATH"
         
-        local ts_port=9001
+        local ts_port=9001 ts_reserved
+        ts_reserved=$(printf '%s\n' 9900 9901 9902; cat "$SITES_DIR"/*.localhost/app_port "$SITES_DIR"/*.localhost/reverb_port 2>/dev/null; sed -n 's/^port=//p' "$SITES_DIR"/*.localhost/lan_config 2>/dev/null)
         
         # Add a server block for each site on a unique port
         if [ -d "$SITES_DIR" ]; then
@@ -5375,9 +5540,13 @@ EOM
                     site_base_name=$(echo "$site_name" | sed 's/\.localhost$//')
 
                     # Same skip as the main site loop: not a servable site.
-                    if [ ! -d "$site_path/public" ] && [ ! -f "$CUSTOM_CADDY_DIR/$site_name" ]; then
+                    if [ ! -d "$site_path/public" ] && [ ! -f "$CUSTOM_CADDY_DIR/$site_name" ] && ! site_is_laravel_native "$site_path"; then
                         continue
                     fi
+
+                    while printf '%s\n' "$ts_reserved" | grep -qx "$ts_port"; do
+                        ((ts_port++))
+                    done
 
                     # Check if this site has a simple reverse_proxy directive
                     local directive_file="$CUSTOM_CADDY_DIR/$site_name"
@@ -5724,6 +5893,27 @@ function cove_minn_version($public) {
 // CLI's site_is_laravel has it.
 function cove_site_is_laravel($site_path) {
     return is_file($site_path . '/artisan') && is_file($site_path . '/bootstrap/app.php') && is_file($site_path . '/public/index.php');
+}
+
+// A Laravel for Go or Rust app, as the CLI's laravel_native_lang knows it:
+// its language, the framework version it builds with, and the port
+// laravel dev serves it on. Null for any other site.
+function cove_site_laravel_native($site_path) {
+    $lang = null; $version = null;
+    $gomod = @file_get_contents($site_path . '/go.mod');
+    if ($gomod !== false && preg_match('/(^|\s)go\.laravel\.com\s+v(\S+)/m', $gomod, $m)) {
+        $lang = 'go'; $version = $m[2];
+    } else {
+        $cargo = @file_get_contents($site_path . '/Cargo.toml');
+        if ($cargo !== false && preg_match('/^laravel-rust\s*=/m', $cargo)) {
+            $lang = 'rust';
+            $lock = @file_get_contents($site_path . '/Cargo.lock');
+            if ($lock !== false && preg_match('/name = "laravel-rust"\nversion = "([^"]+)"/', $lock, $m)) $version = $m[1];
+        }
+    }
+    if ($lang === null) return null;
+    $port = trim((string) @file_get_contents($site_path . '/app_port'));
+    return ['lang' => $lang, 'version' => $version, 'port' => ctype_digit($port) ? (int) $port : null];
 }
 
 // A Laravel .env as key => value, quotes removed and nothing expanded:
@@ -6726,11 +6916,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'GET') {
                     $is_minn = cove_site_is_minn($site_path . '/public');
                     $is_wp = $is_minn || file_exists($site_path . '/public/wp-config.php');
                     $laravel = !$is_wp && cove_site_is_laravel($site_path) ? cove_laravel_facts($site_path, str_replace('.localhost', '', $item)) : null;
+                    $native = !$is_wp && !$laravel ? cove_site_laravel_native($site_path) : null;
 
                     $__f = $__facts[$item] ?? [];
                     $__f['visit'] = cove_last_visit($site_path . '/logs/caddy.log', $__f['visit'] ?? null);
                     $static_facts = null;
-                    if (!$is_wp && !$laravel) {
+                    if (!$is_wp && !$laravel && !$native) {
                         $pm = @filemtime($site_path . '/public') ?: 0;
                         if (($__f['static']['mtime'] ?? -1) !== $pm) $__f['static'] = cove_static_facts($site_path . '/public') + ['mtime' => $pm];
                         $static_facts = ['title' => $__f['static']['title'], 'files' => $__f['static']['files']];
@@ -6744,9 +6935,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'GET') {
                         'mappings' => $mappings_list,
                         'multisite' => $multisite_mode !== '' ? $multisite_mode : null,
                         'domain' => 'https://' . $item . $__cove_port_suffix,
-                        'type' => $is_minn ? 'Minn' : ($laravel ? 'Laravel' : (file_exists($site_path . "/public/wp-config.php") ? 'WordPress' : 'Plain')),
+                        'type' => $is_minn ? 'Minn' : ($laravel ? 'Laravel' : ($native ? ($native['lang'] === 'go' ? 'Laravel Go' : 'Laravel Rust') : (file_exists($site_path . "/public/wp-config.php") ? 'WordPress' : 'Plain'))),
                         // Laravel: {version, db (the connection), db_name}.
                         'laravel' => $laravel,
+                        // Laravel for Go or Rust: {lang, version, port}.
+                        'native' => $native,
                         // On a Minn site, the WordPress release the engine speaks.
                         'wp_version' => $wp_version,
                         'minn_version' => $is_minn ? cove_minn_version($site_path . '/public') : null,
@@ -12031,7 +12224,7 @@ $__cove_demo = file_exists(getenv('HOME') . '/Cove/demo') ? (trim((string) @file
                     { id: 'all', label: 'all', test: () => true },
                     { id: 'wp', label: 'wordpress', test: s => s.type === 'WordPress' },
                     { id: 'minn', label: 'minn', test: s => s.type === 'Minn' },
-                    { id: 'laravel', label: 'laravel', test: s => s.type === 'Laravel' },
+                    { id: 'laravel', label: 'laravel', test: s => s.type === 'Laravel' || this.isLaravelNative(s) },
                     { id: 'static', label: 'static', test: s => s.type === 'Plain' },
                     { id: 'pinned', label: 'pinned', test: s => this.isPinned(s.name) },
                     { id: 'attention', label: 'php errors', dot: 'danger', test: s => !!this.siteAttention(s) },
@@ -12066,9 +12259,13 @@ $__cove_demo = file_exists(getenv('HOME') . '/Cove/demo') ? (trim((string) @file
                 if (type === 'WordPress') return { cls: 'wp', pill: 'WP', name: 'WordPress', short: 'wp' };
                 if (type === 'Minn') return { cls: 'minn', pill: 'MINN', name: 'Minn Engine', short: 'minn' };
                 if (type === 'Laravel') return { cls: 'laravel', pill: 'LARAVEL', name: 'Laravel', short: 'laravel' };
+                if (type === 'Laravel Go') return { cls: 'laravel', pill: 'LARAVEL GO', name: 'Laravel for Go', short: 'laravel' };
+                if (type === 'Laravel Rust') return { cls: 'laravel', pill: 'LARAVEL RUST', name: 'Laravel for Rust', short: 'laravel' };
                 return { cls: 'static', pill: 'STATIC', name: 'static', short: 'static' };
             },
             isWpLike(site) { return !!site && (site.type === 'WordPress' || site.type === 'Minn'); },
+            // A Laravel for Go or Rust app: its own server, which laravel dev runs.
+            isLaravelNative(site) { return !!site && (site.type === 'Laravel Go' || site.type === 'Laravel Rust'); },
             // A one-time login: WordPress's admin, or a Laravel app's own users.
             canLogIn(site) { return this.isWpLike(site) || (!!site && site.type === 'Laravel'); },
 
@@ -12876,6 +13073,10 @@ $__cove_demo = file_exists(getenv('HOME') . '/Cove/demo') ? (trim((string) @file
                     const v = (site.laravel || {}).version;
                     return v ? '<span class="sl-ver" title="Laravel ' + esc(v) + '">' + esc(v) + '</span>' : '';
                 }
+                if (this.isLaravelNative(site)) {
+                    const v = (site.native || {}).version;
+                    return v ? '<span class="sl-ver" title="' + esc(this.siteTypeInfo(site.type).name + ' ' + v) + '">' + esc(v) + '</span>' : '';
+                }
                 if (site.type === 'Minn') {
                     if (!site.minn_version) return '';
                     return '<span class="sl-ver" title="Minn Engine ' + esc(site.minn_version) + (site.wp_version ? ', speaking WordPress ' + esc(site.wp_version) : '') + '">' + esc(site.minn_version) + '</span>';
@@ -12924,6 +13125,10 @@ $__cove_demo = file_exists(getenv('HOME') . '/Cove/demo') ? (trim((string) @file
                     const st = site.static || {};
                     const files = st.files ? '<span class="n">' + (st.files >= 5000 ? '5000+' : st.files) + ' file' + (st.files === 1 ? '' : 's') + '</span>' : '';
                     top = st.title ? '“' + esc(st.title) + '”' + (files ? ' <span class="n">·</span> ' + files : '') : (files || '<span class="n">static files</span>');
+                } else if (this.isLaravelNative(site)) {
+                    // Where laravel dev serves it; `cove laravel <site>` says whether it runs.
+                    const n = site.native || {};
+                    top = '<span class="n">laravel dev' + (n.port ? ' · port ' + esc(n.port) : '') + '</span>';
                 } else if (site.type === 'Laravel') {
                     // The database .env names; the kind column has the version.
                     const l = site.laravel || {};
@@ -13115,7 +13320,7 @@ $__cove_demo = file_exists(getenv('HOME') . '/Cove/demo') ? (trim((string) @file
                     { type: 'Minn', color: 'var(--minn)', chip: 'minn' },
                     { type: 'Laravel', color: 'var(--laravel)', chip: 'laravel' },
                     { type: 'Plain', color: 'var(--panel-border-strong)', chip: 'static' },
-                ].map(t => ({ ...t, n: sites.filter(s => s.type === t.type).length, b: sites.filter(s => s.type === t.type).reduce((x, s) => x + (s.size_bytes || 0), 0) })).filter(t => t.n);
+                ].map(t => ({ ...t, n: sites.filter(s => s.type === t.type || (t.type === 'Laravel' && this.isLaravelNative(s))).length, b: sites.filter(s => s.type === t.type || (t.type === 'Laravel' && this.isLaravelNative(s))).reduce((x, s) => x + (s.size_bytes || 0), 0) })).filter(t => t.n);
                 const typeName = (t) => esc(this.siteTypeInfo(t.type).name.toLowerCase());
                 $id('slTypeStack').innerHTML = sites.length ? types.map(t => '<i style="width:' + (t.n / sites.length * 100).toFixed(2) + '%;background:' + t.color + '" title="' + this.siteTypeInfo(t.type).name + ': ' + t.n + '"></i>').join('') : '';
                 $id('slTypeLegend').innerHTML = types.map(t => '<li><button type="button" data-chip-go="' + t.chip + '"><i style="background:' + t.color + '"></i>' + typeName(t) + ' ' + t.n + '</button></li>').join('');
@@ -20019,7 +20224,7 @@ show_general_help() {
     help_section "Laravel"
     help_cmd artisan "Runs a Laravel site's artisan from anywhere."
     help_cmd composer "Runs Composer in a site on the PHP the site serves with."
-    help_cmd laravel "Laravel users and workers: queue, scheduler, Reverb."
+    help_cmd laravel "Laravel users and workers: queue, scheduler, Reverb, dev (Go, Rust)."
     help_cmd postgres "Optional PostgreSQL server for Laravel sites."
     help_cmd redis "Optional Redis for Laravel caches, sessions and queues."
     echo ""
@@ -20181,7 +20386,8 @@ display_command_help() {
             echo "                   minn       WordPress with Minn Engine installed over it"
             echo "                              (WordPress's own files parked in wp-parked/)."
             echo "                   laravel    A new Laravel application. The site folder is the"
-            echo "                              project; its public/ is the webroot."
+            echo "                              project; its public/ is the webroot. With --go"
+            echo "                              or --rust, Laravel for Go or Rust instead."
             echo ""
             echo "Flags (a value flag takes --flag=value or --flag value; an unknown"
             echo "flag is an error):"
@@ -20211,6 +20417,16 @@ display_command_help() {
             echo "                 site folder is the project. Nothing in it is run."
             echo "                 WordPress from elsewhere comes in with 'cove import'."
             echo "  --branch=<b>   With a git URL: the branch or tag to check out."
+            echo "  --go, --rust   With laravel: a Laravel for Go or Laravel for Rust app,"
+            echo "                 made with the Laravel CLI (laravel new --go|--rust). It"
+            echo "                 builds into its own web server, which 'laravel dev' runs"
+            echo "                 on a port of the site's own (rebuilding on every save,"
+            echo "                 with a queue worker and Vite), and Caddy sends the site's"
+            echo "                 requests there; the watchdog keeps it running (see 'cove"
+            echo "                 laravel <site> dev'). Needs the Laravel CLI, Go 1.27+ or"
+            echo "                 Rust 1.99+, and Node.js; Cove says how to get what's"
+            echo "                 missing. --database works as for PHP; mail goes to the"
+            echo "                 app's log, as these frameworks have no SMTP mailer yet."
             echo "  --seed         Laravel: run the database seeders after the migrations."
             echo "  --no-reload    Don't reload Caddy afterwards (for scripts that add"
             echo "                 several sites and run 'cove reload' once)."
@@ -20226,6 +20442,8 @@ display_command_help() {
             echo "  cove add myapp laravel                 Laravel on SQLite."
             echo "  cove add myapp laravel --database=mysql  Laravel on Cove's MariaDB."
             echo "  cove add myapp laravel --database=pgsql  Laravel on PostgreSQL."
+            echo "  cove add myapp laravel --go            Laravel for Go on SQLite."
+            echo "  cove add myapp laravel --rust --database=mariadb  Laravel for Rust on MariaDB."
             echo "  cove add shop --from=git@github.com:acme/shop.git  An existing app, cloned."
             echo "  cove add shop --from=~/Herd/shop --seed  An existing app, copied, seeded."
             echo "  cove add tools --from=https://example.com/releases/tools.zip  An app from a release."
@@ -20469,9 +20687,10 @@ display_command_help() {
             echo "Pair with 'cove login <site> --url=<subsite-url>' to log in to one."
             ;;
         mappings)
-            echo "Usage: cove mappings <site> [add|remove] [domain]"
+            echo "Usage: cove mappings <site> [add|remove] [domain] [--public]"
             echo ""
             echo "Manage additional domain mappings for a site."
+            echo "Add --public to keep a mapping out of /etc/hosts (external DNS)."
             echo "Mappings allow a single site to be served from multiple domains."
             echo "A leading '*.' (quoted: '*.mysite.localhost') answers on every subdomain."
             ;;
@@ -21365,7 +21584,7 @@ cove_add() {
 
     if [ -z "$site_name" ]; then
         gum style --foreground red "❌ Error: A site name is required."
-        echo "Usage: cove add <name> [type] [--plain] [--minn[=<zip>]] [--wp-version=<ver>] [--php=<ver>] [--multisite[=subdomain]] [--database=sqlite|mysql|mariadb|pgsql] [--from=<folder, git URL or archive>] [--branch=<name>] [--seed] [--no-reload]"
+        echo "Usage: cove add <name> [type] [--plain] [--minn[=<zip>]] [--wp-version=<ver>] [--php=<ver>] [--multisite[=subdomain]] [--database=sqlite|mysql|mariadb|pgsql] [--go|--rust] [--from=<folder, git URL or archive>] [--branch=<name>] [--seed] [--no-reload]"
         echo "See: cove add --help"
         exit 1
     fi
@@ -21397,11 +21616,11 @@ cove_add() {
     local php_pin=""
     local multisite_mode=""
     local database=""
-    local from="" branch="" seed=false
+    local from="" branch="" seed=false lang=""
     shift
     # Value flags take --flag=value or --flag value. An unknown flag stops
     # here: dropped silently, `--from ~/app` (no =) built a blank app.
-    local usage="Usage: cove add <name> [type] [--plain] [--minn[=<zip>]] [--wp-version=<ver>] [--php=<ver>] [--multisite[=subdomain]] [--database=sqlite|mysql|mariadb|pgsql] [--from=<folder, git URL or archive>] [--branch=<name>] [--seed] [--no-reload]   (cove add --help)"
+    local usage="Usage: cove add <name> [type] [--plain] [--minn[=<zip>]] [--wp-version=<ver>] [--php=<ver>] [--multisite[=subdomain]] [--database=sqlite|mysql|mariadb|pgsql] [--go|--rust] [--from=<folder, git URL or archive>] [--branch=<name>] [--seed] [--no-reload]   (cove add --help)"
     local arg val
     while [ $# -gt 0 ]; do
         arg="$1"; shift
@@ -21435,6 +21654,13 @@ cove_add() {
                             if [[ "$from" != /* ]] && [ -e "$caller_dir/$from" ]; then from="$caller_dir/$from"; fi ;;
             --branch=*)     branch="${arg#*=}" ;;
             --seed)         seed=true ;;
+            # Laravel for Go or Rust, with laravel: cove add myapp laravel --go
+            --go|--rust)
+                if [ -n "$lang" ] && [ "$lang" != "${arg#--}" ]; then
+                    gum style --foreground red "❌ Error: An app is either Go or Rust." "$usage"
+                    exit 1
+                fi
+                lang="${arg#--}" ;;
             -*)
                 gum style --foreground red "❌ Error: Unknown option '$arg'." "$usage"
                 exit 1 ;;
@@ -21517,6 +21743,23 @@ cove_add() {
     esac
     # Decided once the project is staged; nothing WordPress happens before.
     [ "$from_detect" = true ] && site_type="from"
+
+    # Laravel for Go or Rust is a new app from the Laravel CLI (laravel new
+    # --go|--rust), with no PHP to pin; an existing one can't come in yet.
+    local lang_name="Go"
+    [ "$lang" = "rust" ] && lang_name="Rust"
+    if [ -n "$lang" ]; then
+        if [ "$site_type" != "laravel" ]; then
+            gum style --foreground red "❌ Error: --$lang goes with laravel." "Try: cove add $site_name laravel --$lang"
+            exit 1
+        elif [ -n "$from" ]; then
+            gum style --foreground red "❌ Error: Cove can't bring in an existing Laravel for $lang_name app yet." "Make a new one: cove add $site_name laravel --$lang"
+            exit 1
+        elif [ -n "$php_pin" ]; then
+            gum style --foreground red "❌ Error: A Laravel for $lang_name app has no PHP to pin."
+            exit 1
+        fi
+    fi
 
     # A Laravel application is its own kind of site: no WordPress to pin,
     # network or hand to Minn Engine.
@@ -21656,6 +21899,10 @@ cove_add() {
         from_shown=$(cove_from_redact "$from")
         cove_from_stage "$site_name" "$from" "$branch" "$([ "$site_type" = plain ] && echo keep-deps)" || exit 1
         cove_from_check_names "$COVE_FROM_STAGE" "$from_shown" || exit 1
+        if site_is_laravel_native "$COVE_FROM_STAGE"; then
+            gum style --foreground red "❌ Error: $from_shown is a $(laravel_native_label "$COVE_FROM_STAGE") app, which Cove can't bring in yet." "Make a new one: cove add $site_name laravel --$(laravel_native_lang "$COVE_FROM_STAGE")"
+            exit 1
+        fi
         if [ "$from_detect" = true ]; then
             if site_is_laravel "$COVE_FROM_STAGE"; then site_type="laravel"; else site_type="plain"; fi
         fi
@@ -21675,6 +21922,8 @@ cove_add() {
 
     if [ "$minn" = true ]; then
         echo "➕ Creating Minn Engine site: $full_hostname"
+    elif [ -n "$lang" ]; then
+        echo "➕ Creating Laravel for $lang_name site: $full_hostname"
     elif [ "$site_type" == "plain" ] && [ -n "$from" ]; then
         echo "➕ Creating app site: $full_hostname"
     else
@@ -21682,6 +21931,8 @@ cove_add() {
     fi
     if [ "$site_type" == "laravel" ] && [ -n "$from" ]; then
         cove_add_laravel_from "$site_name" "$site_dir" "$from_shown" "$branch" "$database" "$php_pin" "$seed" || exit 1
+    elif [ "$site_type" == "laravel" ] && [ -n "$lang" ]; then
+        cove_add_laravel_native "$site_name" "$site_dir" "$lang" "$database" "$seed" || exit 1
     elif [ "$site_type" == "laravel" ]; then
         cove_add_laravel "$site_name" "$site_dir" "$database" "$php_pin" "$seed" || exit 1
     elif [ "$site_type" == "plain" ] && [ -n "$from" ]; then
@@ -21896,6 +22147,15 @@ PHP
         local next_line=""
         [ -n "$COVE_ADD_NEXT" ] && next_line="Next, in the site folder: $COVE_ADD_NEXT"
         gum style --border normal --margin "1" --padding "1 2" --border-foreground 212 "✅ App set up from $from_shown" "URL: $(url_for "$full_hostname")" "Folder: $site_dir" ${next_line:+"$next_line"} "${COVE_ADD_NOTES[@]}"
+    elif [ "$site_type" == "laravel" ] && [ -n "$lang" ]; then
+        local db_line="Database: SQLite, $([ "$lang" = go ] && echo storage/database.sqlite || echo storage/app/database.sqlite)" up_line
+        [ "$database" != "sqlite" ] && db_line="Database: $(cove_db_name "$site_name") on Cove's MariaDB ($database)"
+        [ "$database" = "pgsql" ] && db_line="Database: $(cove_db_name "$site_name") on Cove's PostgreSQL"
+        up_line="laravel dev is running it (server, queue worker, Vite) and rebuilds on save; its output: $site_dir/logs/laravel-dev.log"
+        if ! cove_wait_for_app "$site_name" 90; then
+            up_line="laravel dev is still building it; the page says so until it answers. Its output: $site_dir/logs/laravel-dev.log"
+        fi
+        gum style --border normal --margin "1" --padding "1 2" --border-foreground 212 "✅ Laravel for $lang_name $(laravel_native_version "$site_dir") Installed" "URL: $(url_for "$full_hostname")" "Folder: $site_dir" "$db_line" "$up_line" "Console commands: cove artisan $site_name <command> (or laravel <command> in the folder)" "Stop or start it: cove laravel $site_name dev off|on" "Mail goes to the app's log (MAIL_MAILER=log): Laravel for $lang_name has no SMTP mailer for Cove's mailbox."
     elif [ "$site_type" == "laravel" ]; then
         local db_line="Database: SQLite, database/database.sqlite"
         [ "$database" != "sqlite" ] && db_line="Database: $(cove_db_name "$site_name") on Cove's MariaDB ($database)"
@@ -22038,6 +22298,195 @@ cove_add_laravel() {
     # In place: the database is the site's now.
     COVE_NEW_DB=""
     rm -rf "$work"
+}
+
+# The tools a Laravel for Go or Rust app ($1 go|rust) is made and run with:
+# the Laravel CLI, Go 1.27+ or Rust 1.99+, and Node.js for Vite. Cove
+# doesn't install compilers; what's missing is listed with how to get it.
+cove_native_toolchain_check() {
+    local lang="$1" missing=() have
+    laravel_native_env
+    command -v laravel >/dev/null 2>&1 || missing+=("The Laravel CLI:  curl -fsSL https://laravel.com/install.sh | sh")
+    if [ "$lang" = "go" ]; then
+        have=$(go env GOVERSION 2>/dev/null | sed 's/^go//; s/[^0-9.].*//')
+        if [ -z "$have" ]; then
+            missing+=("Go 1.27 or later:  $([ "$OS" = macos ] && echo "brew install go" || echo "https://go.dev/doc/install")")
+        elif [ "$(printf '%s\n' 1.27 "$have" | sort -V | head -n 1)" != "1.27" ]; then
+            missing+=("Go 1.27 or later (this is $have):  $([ "$OS" = macos ] && echo "brew upgrade go" || echo "https://go.dev/doc/install")")
+        fi
+    else
+        have=$(rustc --version 2>/dev/null | awk '{print $2}')
+        if [ -z "$have" ] || ! command -v cargo >/dev/null 2>&1; then
+            missing+=("Rust 1.99 or later, with cargo:  curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh")
+        elif [ "$(printf '%s\n' 1.99 "${have%%-*}" | sort -V | head -n 1)" != "1.99" ]; then
+            missing+=("Rust 1.99 or later (this is $have):  rustup update")
+        fi
+    fi
+    if ! command -v node >/dev/null 2>&1 || ! command -v npm >/dev/null 2>&1; then
+        missing+=("Node.js LTS with npm, for Vite:  $([ "$OS" = macos ] && echo "brew install node" || echo "https://nodejs.org/en/download")")
+    fi
+    [ "${#missing[@]}" -eq 0 ] && return 0
+    gum style --foreground red "❌ Error: Laravel for $([ "$lang" = go ] && echo Go || echo Rust) needs tools this machine doesn't have yet:"
+    printf '   - %s\n' "${missing[@]}"
+    echo "   Then run cove add again."
+    return 1
+}
+
+# A value made safe inside a URL (a database password in DATABASE_URL).
+cove_url_encode() {
+    local s="$1" out="" c i
+    for ((i = 0; i < ${#s}; i++)); do
+        c="${s:i:1}"
+        case "$c" in
+            [a-zA-Z0-9._~-]) out="$out$c" ;;
+            *) out="$out$(printf '%%%02X' "'$c")" ;;
+        esac
+    done
+    echo "$out"
+}
+
+# Waits up to $2 seconds for a Go or Rust app ($1) to answer on its port.
+cove_wait_for_app() {
+    local port i
+    port=$(laravel_app_port "$1" peek) || return 1
+    for ((i = 0; i < $2; i++)); do
+        curl -s -o /dev/null --max-time 2 "http://127.0.0.1:$port/up" 2>/dev/null && return 0
+        sleep 1
+    done
+    return 1
+}
+
+# Creates a Laravel for Go or Rust app for `cove add <name> laravel --go|
+# --rust` with the Laravel CLI (laravel new --go|--rust: the skeleton, its
+# Go modules or crates, npm packages, .env and the app key), then Cove's
+# part. New apps talk to PostgreSQL; for SQLite (Cove's default, as for a PHP
+# app) or MariaDB/MySQL the driver is switched the way Laravel's docs say:
+# Go's in bootstrap/app.go (then go mod tidy), Rust's as a Cargo feature.
+# .env gets the https address, the database and a sender at the site's
+# name; the migrations run. Built under ~/Cove/cache and moved in whole,
+# then the site gets a port (app_port) and `laravel dev` starts, as the
+# site's dev worker. What the tools printed is in logs/laravel-setup.log.
+cove_add_laravel_native() {
+    local site_name="$1" site_dir="$2" lang="$3" database="$4" seed="$5"
+    local full_hostname="$site_name.localhost" db_name="" server="mariadb" url conn driver
+    [ "$database" = "pgsql" ] && server="pgsql"
+
+    cove_native_toolchain_check "$lang" || return 1
+
+    mkdir -p "$COVE_DIR/cache" || return 1
+    local work
+    work=$(mktemp -d "$COVE_DIR/cache/laravel-new-$site_name.XXXXXX") || return 1
+    COVE_NEW_WORK="$work"
+    local stage="$work/$site_name" log="$work/setup.log"
+
+    if [ "$database" != "sqlite" ]; then
+        source_config
+        db_name=$(cove_db_name "$site_name")
+        if ! cove_laravel_create_db "$db_name" "$server"; then
+            rm -rf "$work"
+            return 1
+        fi
+        COVE_NEW_DB="$server $db_name"
+    fi
+
+    # The database: its URL (and, for Rust, the connection's name) and the
+    # driver the app is built with.
+    case "$database" in
+        sqlite)
+            conn="sqlite" driver="sqlite"
+            if [ "$lang" = "go" ]; then url="sqlite:storage/database.sqlite"; else url="sqlite://storage/app/database.sqlite?mode=rwc"; fi ;;
+        pgsql)
+            conn="postgres" driver="postgres"
+            url="postgres://$(cove_url_encode "$(config_get PGSQL_USER)"):$(cove_url_encode "$(config_get PGSQL_PASSWORD)")@127.0.0.1:$(cove_pg_port)/$db_name" ;;
+        *)
+            # MariaDB's own SQL, unless MySQL was asked for by name.
+            conn="$( [ "$database" = mysql ] && echo mysql || echo mariadb )" driver="mysql"
+            url="$conn://$(cove_url_encode "$DB_USER"):$(cove_url_encode "$DB_PASSWORD")@127.0.0.1:3306/$db_name" ;;
+    esac
+
+    (
+        echo "Installing Laravel for $([ "$lang" = go ] && echo Go || echo Rust) (laravel new; a first build takes a minute or two)..."
+        if ! (cd "$work" && laravel new "$site_name" "--$lang" < /dev/null) > "$log" 2>&1 || [ "$(laravel_native_lang "$stage")" != "$lang" ]; then
+            echo "❌ Error: laravel new could not create the application:"
+            tail -n 15 "$log" | sed 's/^/   /'
+            exit 1
+        fi
+        cd "$stage" || exit 1
+
+        if [ "$driver" != "postgres" ]; then
+            echo "   - Switching the database driver to $driver..."
+            if [ "$lang" = "go" ]; then
+                if ! grep -q '"go.laravel.com/db/postgres"' bootstrap/app.go 2>/dev/null; then
+                    echo "❌ Error: bootstrap/app.go doesn't list the PostgreSQL driver where Cove expects it, so it can't switch to $driver."
+                    exit 1
+                fi
+                sed -i.cove-bak "s#\"go.laravel.com/db/postgres\"#\"go.laravel.com/db/$driver\"#; s#postgres\\.Driver#$driver.Driver#g" bootstrap/app.go && rm -f bootstrap/app.go.cove-bak
+                if ! go mod tidy >> "$log" 2>&1; then
+                    echo "❌ Error: go mod tidy failed after the driver switch:"
+                    tail -n 10 "$log" | sed 's/^/   /'
+                    exit 1
+                fi
+            else
+                if ! grep -q '"database-postgres"' Cargo.toml; then
+                    echo "❌ Error: Cargo.toml doesn't enable database-postgres where Cove expects it, so it can't switch to $driver."
+                    exit 1
+                fi
+                sed -i.cove-bak "s#\"database-postgres\"#\"database-$driver\"#" Cargo.toml && rm -f Cargo.toml.cove-bak
+            fi
+        fi
+
+        [ -f .env ] || cp .env.example .env
+        local set="{\"APP_URL\":$(cove_json_str "$(url_for "$full_hostname")"),\"DATABASE_URL\":$(cove_json_str "$url"),\"SERVER_HOST\":\"127.0.0.1\",\"MAIL_FROM_ADDRESS\":$(cove_json_str "hello@$full_hostname")"
+        [ "$lang" = "rust" ] && set="$set,\"DB_CONNECTION\":\"$conn\""
+        if ! COVE_ENV_SET="$set}" laravel_env_set "$stage/.env"; then
+            echo "❌ Error: Could not write the application's .env."
+            exit 1
+        fi
+        mkdir -p storage/app
+
+        echo "   - Running migrations..."
+        if ! laravel migrate --force --no-interaction < /dev/null >> "$log" 2>&1; then
+            echo "❌ Error: The migrations failed:"
+            tail -n 15 "$log" | sed 's/^/   /'
+            exit 1
+        fi
+        if [ "$seed" = true ]; then
+            echo "   - Seeding the database..."
+            laravel db:seed --force --no-interaction < /dev/null >> "$log" 2>&1 || echo "⚠️  The seeders failed; the app is installed. Run them with: cove artisan $site_name db:seed"
+        fi
+
+        printf '\n# Cove: this site'"'"'s own files (access logs, backups, settings)\n%s\n' "$(printf '/%s\n' $COVE_SITE_OWN)" >> .gitignore
+    )
+
+    if [ $? -ne 0 ] || ! site_is_laravel_native "$stage"; then
+        gum style --foreground red "❌ Laravel for $([ "$lang" = go ] && echo Go || echo Rust) installation failed. Please review the errors above."
+        echo "   - Cleaning up failed installation..."
+        [ -n "$db_name" ] && cove_server_db_drop "$server" "$db_name"
+        rm -rf "$work"
+        return 1
+    fi
+    if [ -d "$site_dir" ] && [ -z "$(ls -A "$site_dir" | grep -vx logs)" ]; then
+        rm -rf "$site_dir"
+    fi
+    if [ -e "$site_dir" ] || ! mv "$stage" "$site_dir"; then
+        gum style --foreground red "❌ Error: Could not move the application into $site_dir."
+        [ -n "$db_name" ] && cove_server_db_drop "$server" "$db_name"
+        rm -rf "$work"
+        return 1
+    fi
+    COVE_NEW_DB=""
+    mkdir -p "$site_dir/logs"
+    mv "$log" "$site_dir/logs/laravel-setup.log" 2>/dev/null
+    rm -rf "$work"
+
+    # Its port (laravel_dev_start writes it into .env too, so a laravel dev
+    # run by hand listens there), then laravel dev as the site's dev worker.
+    if ! laravel_app_port "$site_name" >/dev/null; then
+        gum style --foreground yellow "⚠️  No free port between 10100 and 10999 for the app; free one, then: cove laravel $site_name dev on"
+        return 0
+    fi
+    echo "dev" > "$site_dir/laravel_workers"
+    laravel_worker_start "$site_name" dev || gum style --foreground yellow "⚠️  laravel dev didn't start; see $site_dir/logs/laravel-dev.log, then: cove laravel $site_name dev on"
 }
 
 # The PDO driver a Laravel database needs, checked on the PHP the site will
@@ -22352,6 +22801,15 @@ cove_from_stage() {
 # any step above the top is outside. An absolute target is inside only when
 # it names the project, where it is or at its home. A project that can't be
 # read through counts as having one, so nothing unchecked gets through.
+if false; then : <<'exit 0'
+###########################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################
+ exit 0
+########################################################################################################################################################################################################
+ exit 0
+########################################################################################################################################################################################################
+ exit 0
+exit 0
+fi
 cove_links_outside() {
     local found
     found=$(COVE_STAGE="$1" COVE_HOME="${2:-}" $(cove_php_cmd) -r '
@@ -22607,16 +23065,7 @@ cove_add_app_from() {
 # file names. Notes for the summary go into COVE_ADD_NOTES; everything the
 # tools printed into the site's logs/laravel-setup.log.
 if false; then : <<'exit 0'
-############################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################
- exit 0
-########################################################################################################################################################################################################
- exit 0
-########################################################################################################################################################################################################
- exit 0
-exit 0
-fi
-if false; then : <<'exit 0'
-##############################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################
+####################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################
  exit 0
 ########################################################################################################################################################################################################
  exit 0
@@ -22938,7 +23387,8 @@ cove_artisan() {
         echo "Usage: cove artisan <site> <artisan arguments…>"
         echo ""
         echo "Runs a Laravel site's artisan from anywhere, on the PHP the site serves"
-        echo "with. A --help after the site name is artisan's own."
+        echo "with. A --help after the site name is artisan's own. For a Laravel for Go"
+        echo "or Rust site, the app's own console commands, through the Laravel CLI."
         echo ""
         echo "Examples:"
         echo "  cove artisan myapp migrate"
@@ -22958,6 +23408,15 @@ cove_artisan() {
     fi
 
     local site_dir="$SITES_DIR/$site_name.localhost"
+    # A Go or Rust app's console commands: through the Laravel CLI (laravel
+    # migrate), or the app itself when that isn't installed.
+    if [ -d "$site_dir" ] && site_is_laravel_native "$site_dir"; then
+        cd "$site_dir" || exit 1
+        laravel_native_env
+        command -v laravel >/dev/null 2>&1 && exec laravel "$@"
+        [ "$(laravel_native_lang "$site_dir")" = go ] && exec go run . "$@"
+        exec cargo run --quiet -- "$@"
+    fi
     if [ ! -d "$site_dir" ] || ! site_is_laravel "$site_dir"; then
         site_not_found "$site_name" "Laravel"
     fi
@@ -23223,6 +23682,8 @@ cove_copy_project() {
         [ -e "$entry" ] || [ -L "$entry" ] || continue
         name="${entry##*/}"
         case " $COVE_SITE_OWN .project.restoring .project.replaced " in *" $name "*) continue ;; esac
+        # A Rust app's build output (often gigabytes) is made again.
+        [ "$name" = "target" ] && [ "$(laravel_native_lang "$src")" = rust ] && continue
         cove_copy_tree "$entry" "$dst/$name" || return 1
     done
 }
@@ -23268,6 +23729,22 @@ cove_copy_database() {
 # Needs source_config.
 laravel_take_database() {
     local site_dir="$1" old_name="$2" new_name="$3" db new_db server
+    # A Go or Rust app names its database in DATABASE_URL; SQLite's file is
+    # inside the folder, so only a server's database needs copying.
+    if site_is_laravel_native "$site_dir"; then
+        read -r server db <<< "$(laravel_native_cove_db "$site_dir" "$old_name")"
+        [ -n "$db" ] || return 0
+        [ "$server" = "pgsql" ] && { ensure_postgres >&2 || return 1; }
+        new_db=$(cove_db_name "$new_name")
+        echo "   - Copying database '$db' to '$new_db'..." >&2
+        cove_copy_database "$db" "$new_db" "$server" || return 1
+        if ! laravel_native_point_db "$site_dir" "$new_db"; then
+            cove_server_db_drop "$server" "$new_db"
+            return 1
+        fi
+        echo "$new_db"
+        return 0
+    fi
     if db=$(laravel_cove_db "$site_dir" "$old_name"); then
         server=$(laravel_db_server "$site_dir")
         if [ "$server" = "pgsql" ]; then
@@ -23384,7 +23861,7 @@ cove_clone() {
 
     local is_wordpress=false is_laravel=false
     [ -f "$source_dir/public/wp-config.php" ] && is_wordpress=true
-    site_is_laravel "$source_dir" && is_laravel=true
+    { site_is_laravel "$source_dir" || site_is_laravel_native "$source_dir"; } && is_laravel=true
 
     # A WordPress source's database is the one its wp-config.php names (a
     # site added before 2.5 spells it with a trailing underscore). The
@@ -23516,7 +23993,13 @@ cove_clone() {
         fi
         laravel_retarget "$new_dir" "$source_name" "$new_name" "$source_dir" || \
             gum style --foreground yellow "⚠️  Could not update APP_URL in the clone's .env."
-        cove_clone_reverb "$new_dir" "$source_dir" "$new_name"
+        if site_is_laravel_native "$new_dir"; then
+            # A port of its own (app_port isn't copied) and its own laravel dev.
+            echo "dev" > "$new_dir/laravel_workers"
+            laravel_app_port "$new_name" >/dev/null && laravel_worker_start "$new_name" dev
+        else
+            cove_clone_reverb "$new_dir" "$source_dir" "$new_name"
+        fi
         # An SQLite file named by a full path outside the folder isn't copied.
         local sqlite_path
         sqlite_path=$(laravel_env_get "$new_dir" DB_DATABASE)
@@ -24160,6 +24643,15 @@ cove_db_list() {
 # ("Unknown collation: 'utf8mb4_uca1400_ai_ci'"). Usage:
 #   cove db fix-collation <site> [--dry-run]
 #   cove db fix-collation --all  [--dry-run]
+if false; then : <<'exit 0'
+#########################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################
+ exit 0
+########################################################################################################################################################################################################
+ exit 0
+########################################################################################################################################################################################################
+ exit 0
+exit 0
+fi
 cove_db_fix_collation() {
     local site_name="" all=false dry_run=false
     local arg
@@ -24307,15 +24799,6 @@ cove_db_fix_collation() {
     fi
 }
 
-if false; then : <<'exit 0'
-#########################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################
- exit 0
-########################################################################################################################################################################################################
- exit 0
-########################################################################################################################################################################################################
- exit 0
-exit 0
-fi
 cove_delete() {
     source_config
     local site_name="$1"
@@ -24405,6 +24888,18 @@ cove_delete() {
             if ! MYSQL_PWD="$DB_PASSWORD" mysql -u "$DB_USER" -e "DROP DATABASE IF EXISTS \`$db_name\`;"; then
                 laravel_workers_release "$site_name"
                 gum style --foreground red "❌ Error: Could not delete the database '$db_name', so the site stays as it is." "Is MariaDB running? See: cove status"
+                exit 1
+            fi
+        fi
+    elif site_is_laravel_native "$site_dir"; then
+        # Only the database Cove made for it (laravel_native_cove_db).
+        local db_name server
+        read -r server db_name <<< "$(laravel_native_cove_db "$site_dir" "$site_name")"
+        if [ -n "$db_name" ]; then
+            echo "🗄️ Deleting database: $db_name"
+            if { [ "$server" = "pgsql" ] && ! ensure_postgres >/dev/null; } || ! cove_server_db_drop "$server" "$db_name"; then
+                laravel_workers_release "$site_name"
+                gum style --foreground red "❌ Error: Could not delete the database '$db_name', so the site stays as it is." "Is $([ "$server" = pgsql ] && echo PostgreSQL || echo MariaDB) running? See: cove status"
                 exit 1
             fi
         fi
@@ -25296,7 +25791,7 @@ cove_health() {
         for sp in "$SITES_DIR"/*; do
             [ -d "$sp" ] || continue
             bn=$(basename "$sp")
-            if [ ! -d "$sp/public" ] && [ ! -f "$CUSTOM_CADDY_DIR/$bn" ]; then
+            if [ ! -d "$sp/public" ] && [ ! -f "$CUSTOM_CADDY_DIR/$bn" ] && ! site_is_laravel_native "$sp"; then
                 zombies=$((zombies+1)); zlist="$zlist $bn"
             fi
         done
@@ -25335,6 +25830,33 @@ cove_health() {
         fi
     done
     [ "$biglog" -eq 0 ] && echo "  ✅ logs within size limits"
+
+    # PHP memory_limit drift (e.g. Homebrew upgrades PHP to a new minor
+    # version and writes a fresh 128M php.ini while ~/Cove/php.ini is higher).
+    local cove_mem cove_mem_b
+    cove_mem=$(cove_ini_get memory_limit "")
+    cove_mem_b=$(cove_memory_to_bytes "$cove_mem")
+    if [ -n "$cove_mem" ] && [ "$cove_mem_b" -ne 0 ]; then
+        local seen_php="" drifted_php=0 php_p real_p pver pmem pmem_b pini
+        while IFS= read -r php_p; do
+            [ -z "$php_p" ] && continue
+            real_p=$(cove_memory_realpath "$php_p")
+            case ",$seen_php," in *",$real_p,"*) continue ;; esac
+            seen_php="$seen_php,$real_p"
+            pmem=$(cove_memory_php_probe "$php_p" 'echo ini_get("memory_limit");' | tail -1)
+            [ -z "$pmem" ] && continue
+            pmem_b=$(cove_memory_to_bytes "$pmem")
+            if [ "$pmem_b" -gt 0 ] && { [ "$cove_mem_b" -eq -1 ] || [ "$pmem_b" -lt "$cove_mem_b" ]; }; then
+                pver=$(cove_memory_php_probe "$php_p" 'echo PHP_VERSION;' | tail -1)
+                pini=$(cove_memory_ini_for "$php_p")
+                echo "  ⚠️  $php_p (${pver:-?}) has memory_limit = $pmem (Cove is $cove_mem; ini: ${pini:-<none>})"
+                echo "     Sync with: cove memory set $cove_mem"
+                drifted_php=$((drifted_php+1))
+                warn=$((warn+1))
+            fi
+        done < <(type -ap php 2>/dev/null)
+        [ "$drifted_php" -eq 0 ] && [ -n "$seen_php" ] && echo "  ✅ PHP memory_limit aligned ($cove_mem)"
+    fi
 
     # Snapshots, backups, previews, and imports: the state Cove keeps
     # outside the site directories. Copy-on-write snapshots grow as their
@@ -27638,7 +28160,7 @@ LAN_START_PORT=8443
 
 # Get the next available LAN port
 get_next_lan_port() {
-    local port=$LAN_START_PORT
+    local port=$LAN_START_PORT taken
     if [ -f "$LAN_PORTS_FILE" ]; then
         # Find the highest port in use and add 1
         local max_port
@@ -27647,6 +28169,10 @@ get_next_lan_port() {
             port=$((max_port + 1))
         fi
     fi
+    taken=$(cove_taken_ports)
+    while printf '%s\n' "$taken" | grep -qx "$port" || (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; do
+        port=$((port + 1))
+    done
     echo "$port"
 }
 
@@ -27797,6 +28323,15 @@ cove_lan_enable() {
         "Run 'cove lan trust' for instructions."
 }
 
+if false; then : <<'exit 0'
+##########################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################
+ exit 0
+########################################################################################################################################################################################################
+ exit 0
+########################################################################################################################################################################################################
+ exit 0
+exit 0
+fi
 cove_lan_disable() {
     local site_name="$1"
     
@@ -27965,9 +28500,19 @@ cove_lan() {
 # that should run and doesn't, so they come back after a crash or a reboot.
 # Each runs in a process group of its own, so stopping one takes the
 # children queue:listen spawns with it. Output goes to logs/laravel-<kind>.log.
+# A Laravel for Go or Rust site has one worker instead, dev: `laravel dev`,
+# which builds the app and runs its server (on the site's app_port, where
+# Caddy sends its requests), a queue worker and Vite, and rebuilds on every
+# save. It is on from the start.
 
 LARAVEL_RUN_DIR="$RUN_DIR/laravel"
-LARAVEL_WORKER_KINDS="queue schedule reverb"
+LARAVEL_WORKER_KINDS="queue schedule reverb dev"
+
+# The workers a site ($1) can have: dev for a Go or Rust app, the artisan
+# ones for a PHP app.
+laravel_site_worker_kinds() {
+    if site_is_laravel_native "$SITES_DIR/$1.localhost"; then echo "dev"; else echo "queue schedule reverb"; fi
+}
 
 # The artisan command a worker runs ($1 the kind), and its arguments ($2 the
 # site, for Reverb's port).
@@ -27995,7 +28540,7 @@ laravel_reverb_port() {
     local site_dir="$SITES_DIR/$1.localhost" port taken
     port=$(cat "$site_dir/reverb_port" 2>/dev/null)
     if [[ "$port" =~ ^[0-9]+$ ]]; then echo "$port"; return 0; fi
-    taken=$(cat "$SITES_DIR"/*.localhost/reverb_port 2>/dev/null)
+    taken=$(cove_taken_ports)
     for port in $(seq 8080 8999); do
         printf '%s\n' "$taken" | grep -qx "$port" && continue
         (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null && continue
@@ -28016,15 +28561,6 @@ laravel_reverb_available() {
 # has no key and fails without a word, and its npm step insists on a TTY. So
 # the keys go into .env first, Composer is Cove's (Linux has no global one),
 # and Echo goes into the front end here. Output in logs/laravel-reverb-install.log.
-if false; then : <<'exit 0'
-#######################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################
- exit 0
-########################################################################################################################################################################################################
- exit 0
-########################################################################################################################################################################################################
- exit 0
-exit 0
-fi
 laravel_reverb_install() {
     local site_name="$1" site_dir="$SITES_DIR/$1.localhost" log rand
     log="$site_dir/logs/laravel-reverb-install.log"
@@ -28103,6 +28639,14 @@ laravel_worker_pid() {
     pid=$(cat "$LARAVEL_RUN_DIR/$1-$2.pid" 2>/dev/null) || return 1
     [[ "$pid" =~ ^[0-9]+$ ]] || return 1
     args=$(ps -o args= -p "$pid" 2>/dev/null) || return 1
+    # dev's shell names the site folder last (see laravel_dev_start).
+    if [ "$2" = "dev" ]; then
+        case "$args" in
+            *" cove-laravel-dev $SITES_DIR/$1.localhost") echo "$pid" ;;
+            *) return 1 ;;
+        esac
+        return 0
+    fi
     # The site's own artisan, by its full path: another site's worker, or a
     # process that reused the pid, doesn't count.
     case "$args" in
@@ -28144,6 +28688,10 @@ laravel_worker_trim_log() {
 laravel_worker_start() {
     local site_name="$1" kind="$2" site_dir="$SITES_DIR/$1.localhost"
     laravel_worker_pid "$site_name" "$kind" >/dev/null && return 0
+    if [ "$kind" = "dev" ]; then
+        laravel_dev_start "$site_name"
+        return
+    fi
     site_is_laravel "$site_dir" || return 1
     write_php_tools || return 1
     mkdir -p "$LARAVEL_RUN_DIR" "$site_dir/logs" || return 1
@@ -28158,6 +28706,59 @@ laravel_worker_start() {
     )
 }
 
+# `laravel dev` for a Go or Rust app, from its folder, told its port and
+# loopback by the environment (which .env doesn't override), so it listens
+# where Caddy sends the site's requests. A shell of its own stays as the
+# group's leader, with the site folder as its last argument for
+# laravel_worker_pid to know it by. Without the Laravel CLI, the app's own
+# npm run dev, which laravel dev runs too.
+laravel_dev_start() {
+    local site_name="$1" site_dir="$SITES_DIR/$1.localhost" port i
+    site_is_laravel_native "$site_dir" || return 1
+    port=$(laravel_app_port "$site_name") || return 1
+    # What an earlier run left (it crashed, or was killed), then a moment
+    # for its port to come free.
+    laravel_dev_stragglers_stop "$site_dir"
+    for i in 1 2 3 4 5 6 7 8 9 10; do
+        (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null || break
+        sleep 0.5
+    done
+    # .env says the same, for a laravel dev run by hand (a clone's came over
+    # with its source's port).
+    if [ "$(laravel_env_get "$site_dir" SERVER_PORT)" != "$port" ]; then
+        COVE_ENV_SET="{\"SERVER_PORT\":\"$port\"}" laravel_env_set "$site_dir/.env" || true
+    fi
+    mkdir -p "$LARAVEL_RUN_DIR" "$site_dir/logs" || return 1
+    laravel_worker_trim_log "$site_dir/logs/laravel-dev.log"
+    (
+        cd "$site_dir" || exit 1
+        laravel_native_env
+        set -m
+        SERVER_HOST=127.0.0.1 SERVER_PORT="$port" \
+            nohup sh -c 'cd "$1" || exit 1; if command -v laravel >/dev/null 2>&1; then laravel dev; else npm run dev; fi; exit $?' cove-laravel-dev "$site_dir" >> "$site_dir/logs/laravel-dev.log" 2>&1 < /dev/null &
+        echo "$!" > "$LARAVEL_RUN_DIR/$site_name-dev.pid"
+    )
+}
+
+# The app's own builds still running from a site folder ($1) once its dev
+# group is gone: air (Go's rebuilder) starts each build in a process group
+# of its own, so a worker killed outright, or past its grace period, leaves
+# the server or the queue worker behind, holding the port or taking jobs.
+# They run by their full path in the folder (storage/framework/air*/main,
+# target/debug/<app>), which nothing else of Cove's does.
+laravel_dev_stragglers_stop() {
+    local pat pids i
+    pat="^$(printf '%s' "$1" | sed 's/[][\\.*^$+?(){}|]/\\&/g')/"
+    pids=$(pgrep -f "$pat" 2>/dev/null) || return 0
+    kill -TERM $pids 2>/dev/null
+    for i in 1 2 3 4 5 6 7 8 9 10; do
+        pgrep -f "$pat" >/dev/null 2>&1 || return 0
+        sleep 0.5
+    done
+    pids=$(pgrep -f "$pat" 2>/dev/null) && kill -KILL $pids 2>/dev/null
+    return 0
+}
+
 laravel_worker_stop() {
     local site_name="$1" kind="$2" pid i
     if pid=$(laravel_worker_pid "$site_name" "$kind"); then
@@ -28170,6 +28771,7 @@ laravel_worker_stop() {
         done
         kill -KILL -- "-$pid" 2>/dev/null
     fi
+    [ "$kind" = "dev" ] && laravel_dev_stragglers_stop "$SITES_DIR/$site_name.localhost"
     rm -f "$LARAVEL_RUN_DIR/$site_name-$kind.pid"
 }
 
@@ -28267,7 +28869,7 @@ laravel_users_run() {
 laravel_workers_json() {
     local site_name="$1" kind pid sep="" out
     out="{\"site\":\"$site_name\""
-    for kind in $LARAVEL_WORKER_KINDS; do
+    for kind in $(laravel_site_worker_kinds "$site_name"); do
         if [ "$kind" = "reverb" ] && ! laravel_reverb_available "$site_name" && ! laravel_worker_wanted "$site_name" reverb; then continue; fi
         pid=$(laravel_worker_pid "$site_name" "$kind") || pid=""
         out="$out,\"$kind\":{\"on\":$(laravel_worker_wanted "$site_name" "$kind" && echo true || echo false),\"running\":$([ -n "$pid" ] && echo true || echo false),\"pid\":${pid:-null}}"
@@ -28314,7 +28916,7 @@ cove_laravel() {
                 done
                 return 0 ;;
             -h|--help)
-                echo "Usage: cove laravel <site> [queue|schedule|reverb] [on|off] [--format=json]"
+                echo "Usage: cove laravel <site> [queue|schedule|reverb|dev] [on|off] [--format=json]"
                 echo "       cove laravel <site> reverb install"
                 echo "       cove laravel <site> users [--format=json]"
                 echo "       cove laravel <site> user add <email> [--name=<name>] [--password=<pw>]"
@@ -28329,6 +28931,10 @@ cove_laravel() {
                 echo "             with Reverb (install:broadcasting --reverb). It listens on a"
                 echo "             port of its own; browsers reach it at wss://<site>.localhost,"
                 echo "             through Caddy, and .env is set up for both."
+                echo "  dev        A Laravel for Go or Rust site's only worker, on from the start:"
+                echo "             laravel dev, which builds the app and runs its server (where"
+                echo "             Caddy sends the site's requests), a queue worker and Vite, and"
+                echo "             rebuilds when a file changes."
                 echo "A worker that is on keeps running: the watchdog starts it again after a"
                 echo "crash or a reboot. Its output goes to logs/laravel-<worker>.log in the site."
                 echo ""
@@ -28364,10 +28970,24 @@ cove_laravel() {
         echo "       cove laravel <site> user add <email> [--name=<name>] [--password=<password>]"
         exit 1
     fi
-    if ! validate_site_name "$site_name" || ! site_is_laravel "$SITES_DIR/$site_name.localhost"; then
+    if ! validate_site_name "$site_name" || { ! site_is_laravel "$SITES_DIR/$site_name.localhost" && ! site_is_laravel_native "$SITES_DIR/$site_name.localhost"; }; then
         site_not_found "$site_name" "Laravel"
     fi
-    local site_dir="$SITES_DIR/$site_name.localhost"
+    local site_dir="$SITES_DIR/$site_name.localhost" native=false
+    site_is_laravel_native "$site_dir" && native=true
+
+    # A Go or Rust app has the one worker, dev; users are a PHP app's.
+    if [ "$native" = true ] && [ -n "$kind" ]; then
+        case "$kind" in
+            dev|server) kind="dev" ;;
+            users|user)
+                gum style --foreground red "❌ Error: Cove lists and adds users only in a PHP Laravel app." "In $(laravel_native_label "$site_dir"), seed them or add a command: cove artisan $site_name list"
+                exit 1 ;;
+            *)
+                gum style --foreground red "❌ Error: $(laravel_native_label "$site_dir") has one worker, dev." "laravel dev runs its server, queue worker and Vite together: cove laravel $site_name dev on"
+                exit 1 ;;
+        esac
+    fi
 
     # "users add" means "user add"; anything else after "users" is a slip.
     if [ "$kind" = "users" ] && [ "$state" = "add" ]; then kind="user"; fi
@@ -28414,7 +29034,7 @@ cove_laravel() {
 
     if [ -n "$kind" ]; then
         case "$kind" in
-            queue|schedule|reverb) ;;
+            queue|schedule|reverb|dev) ;;
             scheduler) kind="schedule" ;;
             websockets|websocket) kind="reverb" ;;
             *) gum style --foreground red "❌ Error: Unknown worker '$kind'." "Use queue, schedule or reverb."; exit 1 ;;
@@ -28429,6 +29049,13 @@ cove_laravel() {
         case "$state" in
             on|start)
                 if [ "$kind" = "reverb" ]; then laravel_reverb_enable "$site_name" || exit 1; fi
+                # A Go or Rust app without a port yet (restored from a backup
+                # made elsewhere) gets one, and Caddy has to learn it.
+                local new_port=false
+                if [ "$kind" = "dev" ] && ! laravel_app_port "$site_name" peek >/dev/null; then
+                    laravel_app_port "$site_name" >/dev/null || { gum style --foreground red "❌ Error: No free port between 10100 and 10999 for the app."; exit 1; }
+                    new_port=true
+                fi
                 if [ "$built" = "pending" ]; then
                     echo "   - Building the front end with Reverb's settings…"
                     built=yes
@@ -28438,6 +29065,9 @@ cove_laravel() {
                 if ! laravel_worker_start "$site_name" "$kind"; then
                     gum style --foreground red "❌ Error: Could not start the $kind worker."
                     exit 1
+                fi
+                if [ "$new_port" = true ] && [ "$no_reload" = false ]; then
+                    cove_reload >/dev/null 2>&1 || gum style --foreground yellow "⚠️  Could not reload Caddy: run cove reload so https://$site_name.localhost reaches the app."
                 fi ;;
             off|stop)
                 laravel_worker_stop "$site_name" "$kind"
@@ -28467,8 +29097,12 @@ cove_laravel() {
         return
     fi
     local k pid line
-    echo "Laravel $(laravel_version "$site_dir") · $site_name.localhost"
-    for k in $LARAVEL_WORKER_KINDS; do
+    if [ "$native" = true ]; then
+        echo "$(laravel_native_label "$site_dir") $(laravel_native_version "$site_dir") · $site_name.localhost → 127.0.0.1:$(laravel_app_port "$site_name" peek)"
+    else
+        echo "Laravel $(laravel_version "$site_dir") · $site_name.localhost"
+    fi
+    for k in $(laravel_site_worker_kinds "$site_name"); do
         if [ "$k" = "reverb" ] && ! laravel_reverb_available "$site_name" && ! laravel_worker_wanted "$site_name" reverb; then continue; fi
         pid=$(laravel_worker_pid "$site_name" "$k") || pid=""
         if [ -n "$pid" ]; then line="running (pid $pid)"
@@ -28575,8 +29209,20 @@ cove_list() {
                 $public_path = $site_path . "/public";
                 // A Laravel site is its whole folder (the project), not just public/.
                 $is_laravel = is_file($site_path . "/artisan") && is_file($site_path . "/bootstrap/app.php") && is_file($public_path . "/index.php");
+                // Laravel for Go (go.laravel.com in go.mod) or Rust (laravel-rust in Cargo.toml).
+                $native = null; $native_version = null;
+                if (!$is_laravel) {
+                    $gomod = @file_get_contents($site_path . "/go.mod");
+                    $cargo = @file_get_contents($site_path . "/Cargo.toml");
+                    if ($gomod !== false && preg_match("/(^|\\s)go\\.laravel\\.com\\s+v(\\S+)/m", $gomod, $nm)) { $native = "Go"; $native_version = $nm[2]; }
+                    elseif ($cargo !== false && preg_match("/^laravel-rust\\s*=/m", $cargo)) {
+                        $native = "Rust";
+                        $lock = @file_get_contents($site_path . "/Cargo.lock");
+                        if ($lock !== false && preg_match("/name = \"laravel-rust\"\\nversion = \"([^\"]+)\"/", $lock, $nm)) $native_version = $nm[1];
+                    }
+                }
                 $laravel_head = $is_laravel ? @file_get_contents($site_path . "/vendor/laravel/framework/src/Illuminate/Foundation/Application.php", false, null, 0, 16384) : false;
-                $measured = $is_laravel ? $site_path : $public_path;
+                $measured = $is_laravel || $native ? $site_path : $public_path;
                 $size = $show_totals && is_dir($measured) ? formatSize(getDirectorySize($measured)) : null;
                 $version = wpVersion($public_path);
                 $status = $version !== null ? ($status_map[$version] ?? null) : null;
@@ -28588,8 +29234,8 @@ cove_list() {
                 $sites[] = [
                     "name" => str_replace(".localhost", "", $item),
                     "domain" => "https://" . $item . $port_suffix,
-                    "type" => file_exists($site_path . "/multisite") ? "Multisite" : ($is_minn ? "Minn" : ($is_laravel ? "Laravel" : (file_exists($site_path . "/public/wp-config.php") ? "WordPress" : "Plain"))),
-                    "laravel_version" => ($laravel_head !== false && preg_match("/const VERSION = \x27([^\x27]+)\x27/", $laravel_head, $lm)) ? $lm[1] : null,
+                    "type" => file_exists($site_path . "/multisite") ? "Multisite" : ($is_minn ? "Minn" : ($is_laravel ? "Laravel" : ($native ? "Laravel " . $native : (file_exists($site_path . "/public/wp-config.php") ? "WordPress" : "Plain")))),
+                    "laravel_version" => ($laravel_head !== false && preg_match("/const VERSION = \x27([^\x27]+)\x27/", $laravel_head, $lm)) ? $lm[1] : $native_version,
                     "minn_version" => ($minn_head !== false && preg_match("/MINN_ENGINE_VERSION\x27, \x27([^\x27]+)\x27/", $minn_head, $mm)) ? $mm[1] : null,
                     "size" => $size,
                     "size_bytes" => $show_totals && is_dir($measured) ? getDirectorySize($measured) : null,
@@ -28605,7 +29251,7 @@ cove_list() {
                     // Per-site PHP pin (`cove php`); "-" = Cove default PHP.
                     // The PHP the site runs on: a `cove php` pin, else the Cove default
                     // (this script runs under it, so PHP_VERSION is that).
-                    "php" => is_file($site_path . "/php_version") ? trim((string) @file_get_contents($site_path . "/php_version")) . " pin" : preg_replace("/^(\\d+\\.\\d+).*$/", "$1", PHP_VERSION),
+                    "php" => $native ? "-" : (is_file($site_path . "/php_version") ? trim((string) @file_get_contents($site_path . "/php_version")) . " pin" : preg_replace("/^(\\d+\\.\\d+).*$/", "$1", PHP_VERSION)),
                     "php_pinned" => is_file($site_path . "/php_version"),
                 ];
             }
@@ -28642,7 +29288,7 @@ cove_list() {
         // Sized from the content: versions run from "6.4" to "7.0-RC4 !".
         // The Version column: what the site runs, WordPress or Laravel or Minn.
         foreach ($sites as &$site) {
-            if ($site["type"] === "Laravel") $site["wp"] = $site["laravel_version"] ?? "-";
+            if (strpos($site["type"], "Laravel") === 0) $site["wp"] = $site["laravel_version"] ?? "-";
             elseif ($site["type"] === "Minn") $site["wp"] = $site["minn_version"] ?? "-";
         }
         unset($site);
@@ -29427,18 +30073,18 @@ cove_login_laravel() {
 
 cove_mappings() {
     local site_name="$1"
-    local action="$2"
-    local domain="$3"
+    local action="${2:-}"
 
     # --- 1. Validation ---
     if [ -z "$site_name" ]; then
         gum style --foreground red "❌ Error: A site name is required."
-        echo "Usage: cove mappings <site> [add|remove] [domain]"
+        echo "Usage: cove mappings <site> [add|remove] [domain] [--public]"
         exit 1
     fi
 
     local site_dir="$SITES_DIR/$site_name.localhost"
     local mappings_file="$site_dir/mappings"
+    local public_file="$site_dir/public_mappings"
 
     if [ ! -d "$site_dir" ]; then
         site_not_found "$site_name"
@@ -29446,13 +30092,25 @@ cove_mappings() {
 
     # --- 2. List Mappings (Default Action) ---
     if [ -z "$action" ] || [ "$action" == "list" ]; then
+        if [ $# -gt 2 ]; then
+            gum style --foreground red "❌ Error: Unexpected argument '$3'."
+            echo "Usage: cove mappings <site> [add|remove] [domain] [--public]"
+            exit 1
+        fi
         echo "🔎 Checking domain mappings for $site_name..."
         
         if [ ! -f "$mappings_file" ] || [ ! -s "$mappings_file" ]; then
              gum style --border normal --margin "1" --padding "1 2" --border-foreground 212 "ℹ️  No additional mappings found." "Main domain: $site_name.localhost"
         else
-            local content
-            content=$(cat "$mappings_file")
+            local content="" line
+            while IFS= read -r line || [ -n "$line" ]; do
+                [ -n "$line" ] || continue
+                if [ -f "$public_file" ] && grep -Fixq -- "$line" "$public_file"; then
+                    content+="${content:+$'\n'}$line (public)"
+                else
+                    content+="${content:+$'\n'}$line"
+                fi
+            done < "$mappings_file"
             gum style --border normal --margin "1" --padding "1 2" --border-foreground 212 "📂 Domain Mappings ($site_name)" "" "$content"
         fi
         return 0
@@ -29460,6 +30118,30 @@ cove_mappings() {
 
     # --- 3. Add Mapping ---
     if [ "$action" == "add" ]; then
+        local domain="" is_public=false arg
+        shift 2
+        for arg in "$@"; do
+            case "$arg" in
+                --public)
+                    is_public=true
+                    ;;
+                -*)
+                    gum style --foreground red "❌ Error: Unknown option '$arg'."
+                    echo "Usage: cove mappings <site> [add|remove] [domain] [--public]"
+                    exit 1
+                    ;;
+                *)
+                    if [ -z "$domain" ]; then
+                        domain="$arg"
+                    else
+                        gum style --foreground red "❌ Error: Unexpected argument '$arg'."
+                        echo "Usage: cove mappings <site> [add|remove] [domain] [--public]"
+                        exit 1
+                    fi
+                    ;;
+            esac
+        done
+
         if [ -z "$domain" ]; then
             gum style --foreground red "❌ Error: Please specify a domain to add."
             exit 1
@@ -29473,9 +30155,19 @@ cove_mappings() {
         fi
 
         # Simple validation: prevent duplicates
-        if [ -f "$mappings_file" ] && grep -Fxq "$domain" "$mappings_file"; then
+        if [ -f "$mappings_file" ] && grep -Fixq -- "$domain" "$mappings_file"; then
+            if [ "$is_public" = true ]; then
+                if ! grep -Fixq -- "$domain" "$public_file" 2>/dev/null; then
+                    echo "$domain" >> "$public_file" || return 1
+                    echo "✅ Marked mapping as public: $domain"
+                else
+                    gum style --foreground yellow "⚠️  Domain '$domain' is already a public mapping on this site."
+                fi
+                prune_etc_hosts "$domain"
+                return 0
+            fi
             gum style --foreground yellow "⚠️  Domain '$domain' is already mapped to this site."
-            exit 0
+            return 0
         fi
 
         local owner
@@ -29485,16 +30177,35 @@ cove_mappings() {
         fi
 
         # Create file if not exists and append
-        echo "$domain" >> "$mappings_file"
-        echo "✅ Added mapping: $domain"
-        
-        regenerate_caddyfile
-        update_etc_hosts
+        if [ "$is_public" = true ]; then
+            if ! grep -Fixq -- "$domain" "$public_file" 2>/dev/null; then
+                echo "$domain" >> "$public_file" || return 1
+            fi
+            echo "$domain" >> "$mappings_file" || return 1
+            echo "✅ Added public mapping: $domain"
+            regenerate_caddyfile
+            prune_etc_hosts "$domain"
+        else
+            echo "$domain" >> "$mappings_file" || return 1
+            echo "✅ Added mapping: $domain"
+            regenerate_caddyfile
+            update_etc_hosts
+        fi
         return 0
     fi
 
     # --- 4. Remove Mapping ---
     if [ "$action" == "remove" ]; then
+        local domain="${3:-}"
+        if [ $# -gt 3 ]; then
+            if [ "$4" == "--public" ]; then
+                gum style --foreground red "❌ Error: '--public' is only supported with 'cove mappings <site> add'."
+            else
+                gum style --foreground red "❌ Error: Unexpected argument '$4'."
+            fi
+            echo "Usage: cove mappings <site> [add|remove] [domain] [--public]"
+            exit 1
+        fi
         if [ -z "$domain" ]; then
             gum style --foreground red "❌ Error: Please specify a domain to remove."
             exit 1
@@ -29502,9 +30213,17 @@ cove_mappings() {
 
         if [ -f "$mappings_file" ]; then
             # Use grep to filter out the domain and write to a temp file
-            if grep -Fxq "$domain" "$mappings_file"; then
-                grep -Fxv "$domain" "$mappings_file" > "${mappings_file}.tmp"
+            if grep -Fixq -- "$domain" "$mappings_file"; then
+                grep -Fixv -- "$domain" "$mappings_file" > "${mappings_file}.tmp"
                 mv "${mappings_file}.tmp" "$mappings_file"
+                if [ -f "$public_file" ]; then
+                    grep -Fixv -- "$domain" "$public_file" > "${public_file}.tmp"
+                    if [ -s "${public_file}.tmp" ]; then
+                        mv "${public_file}.tmp" "$public_file"
+                    else
+                        rm -f "${public_file}.tmp" "$public_file"
+                    fi
+                fi
                 echo "✅ Removed mapping: $domain"
                 
                 regenerate_caddyfile
@@ -29522,7 +30241,7 @@ cove_mappings() {
 
     # --- 5. Unknown Action ---
     gum style --foreground red "❌ Error: Unknown action '$action'."
-    echo "Usage: cove mappings <site> [add|remove] [domain]"
+    echo "Usage: cove mappings <site> [add|remove] [domain] [--public]"
     exit 1
 }
 # `cove mcp`: a Model Context Protocol server on stdin/stdout, so an AI agent
@@ -29539,7 +30258,7 @@ cove_mappings() {
 # comes from the environment, never $argv (see ensure_cli_argv_fix).
 
 if false; then : <<'exit 0'
-#######################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################
+##################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################
  exit 0
 ########################################################################################################################################################################################################
  exit 0
@@ -30036,6 +30755,7 @@ function tools(): array {
                 'from' => ['type' => 'string', 'description' => 'Laravel or plain: an existing project to set up instead of a new one, a git URL (https://…, git@host:path), a folder (copied; the original is left alone) or an archive (.zip, .tar.gz, .tgz or .tar: a file or an https:// link). Not WordPress: that comes in with cove import.'],
                 'branch' => ['type' => 'string', 'description' => 'With a git URL in from: the branch or tag to check out.'],
                 'seed' => ['type' => 'boolean', 'description' => 'Laravel only: run the database seeders after the migrations.'],
+                'language' => ['type' => 'string', 'enum' => ['php', 'go', 'rust'], 'description' => 'Laravel only: php (the default), or go or rust for a new Laravel for Go or Laravel for Rust app, which laravel dev runs as its own server (cove laravel <site> dev). Needs the Laravel CLI, Go 1.27+ or Rust 1.99+, and Node.js on this machine.'],
                 'wp_version' => ['type' => 'string', 'description' => 'A WordPress version such as 6.8.3, or nightly. Default latest.'],
                 'php' => ['type' => 'string', 'description' => 'Pin an older PHP, e.g. 8.2. Default: the bundled PHP.'],
                 'multisite' => ['type' => 'string', 'enum' => ['subdirectory', 'subdomain'], 'description' => 'Install a multisite network instead of a single site.'],
@@ -30319,6 +31039,9 @@ function call_tool(string $name, array $a): array {
             elseif ($type === 'laravel') {
                 $args[] = 'laravel';
                 if (!empty($a['wp_version']) || !empty($a['multisite'])) throw new ToolError('wp_version and multisite are for WordPress sites.');
+                $language = (string) ($a['language'] ?? 'php');
+                if (!in_array($language, ['php', 'go', 'rust'], true)) throw new ToolError('language is php, go or rust.');
+                if ($language !== 'php') $args[] = '--' . $language;
                 if (!empty($a['database'])) {
                     if (!in_array($a['database'], ['sqlite', 'mysql', 'mariadb', 'pgsql'], true)) throw new ToolError('database is sqlite, mysql, mariadb or pgsql.');
                     $args[] = '--database=' . $a['database'];
@@ -30334,6 +31057,7 @@ function call_tool(string $name, array $a): array {
             elseif ($type !== 'wordpress') throw new ToolError("type is wordpress, laravel, plain or minn.");
             if ($type !== 'laravel' && $type !== 'plain' && !empty($a['from'])) throw new ToolError('from is for Laravel or plain sites.');
             if ($type !== 'laravel' && !empty($a['seed'])) throw new ToolError('seed is for Laravel sites.');
+            if ($type !== 'laravel' && !empty($a['language']) && $a['language'] !== 'php') throw new ToolError('language is for Laravel sites.');
             if ($type !== 'laravel' && !empty($a['database'])) throw new ToolError('database is for Laravel sites; WordPress always gets MariaDB.');
             if (!empty($a['wp_version'])) {
                 if (!preg_match('/^(latest|nightly|\d+\.\d+(\.\d+)?([-.][a-zA-Z0-9.]+)?)$/', (string) $a['wp_version'])) throw new ToolError('wp_version is a version such as 6.8.3, or latest or nightly.');
@@ -31020,6 +31744,22 @@ cove_memory_php_probe() {
     env -u PHPRC "$1" -r "$2" 2>/dev/null
 }
 
+# Converts a PHP shorthand memory size (e.g. 128M, 2G, -1) to bytes.
+# Prints -1 for unlimited; prints 0 for empty or unparseable input.
+cove_memory_to_bytes() {
+    local s="${1:-}" n suffix
+    s=$(printf '%s' "$s" | tr -d '[:space:]')
+    [ "$s" = "-1" ] && { echo -1; return; }
+    [[ "$s" =~ ^[0-9]+[KMGkmg]?$ ]] || { echo 0; return; }
+    n="${s%[KMGkmg]}"; suffix="${s#$n}"
+    case "$suffix" in
+        K|k) echo $((n * 1024)) ;;
+        M|m) echo $((n * 1024 * 1024)) ;;
+        G|g) echo $((n * 1024 * 1024 * 1024)) ;;
+        *)   echo "$n" ;;
+    esac
+}
+
 cove_memory_show() {
     gum style --foreground "212" --bold "PHP memory_limit audit"
     echo ""
@@ -31073,7 +31813,7 @@ cove_memory_show() {
         echo "       php.ini       = ${php_ini:-<none>}"
         echo "       memory_limit  = ${php_mem:-unknown}"
         found=true
-    done < <(which -a php 2>/dev/null)
+    done < <(type -ap php 2>/dev/null)
     if ! $found; then
         echo "   (no 'php' binary on PATH)"
     fi
@@ -31104,10 +31844,10 @@ cove_memory_show() {
 }
 
 cove_memory_set() {
-    local value="$1"
+    local target_value="$1"
     local auto_yes="${2:-false}"
 
-    if [ -z "$value" ]; then
+    if [ -z "$target_value" ]; then
         gum style --foreground red "❌ Missing value. Usage: cove memory set <value> (e.g. 2G)"
         exit 1
     fi
@@ -31115,21 +31855,21 @@ cove_memory_set() {
     # Non-interactive callers have no TTY; gum confirm aborts there. Auto-yes
     # so scripted fleet updates can bump every writable ini without hanging.
     [ -t 0 ] || auto_yes=true
-    if [ "$value" != "-1" ] && [[ ! "$value" =~ ^[0-9]+[KMG]?$ ]]; then
-        gum style --foreground red "❌ Invalid value '$value'. Use e.g. 512M, 2G, or -1 for unlimited."
+    if [ "$target_value" != "-1" ] && [[ ! "$target_value" =~ ^[0-9]+[KMG]?$ ]]; then
+        gum style --foreground red "❌ Invalid value '$target_value'. Use e.g. 512M, 2G, or -1 for unlimited."
         exit 1
     fi
 
     echo ""
-    gum style --foreground "212" --bold "Setting memory_limit = $value"
+    gum style --foreground "212" --bold "Setting memory_limit = $target_value"
     echo ""
 
     # 1) Cove CLI ini — source of truth for Cove
     echo "📁 Updating $PHP_INI_FILE"
     local k
     for k in memory_limit upload_max_filesize post_max_size; do
-        cove_ini_set "$k" "$value"
-        echo "   ✓ ${k} = ${value}"
+        cove_ini_set "$k" "$target_value"
+        echo "   ✓ ${k} = ${target_value}"
     done
 
     # 2) Regenerate Caddyfile so FrankenPHP web server picks up the new values
@@ -31137,7 +31877,7 @@ cove_memory_set() {
     regenerate_caddyfile
 
     # 3) External PHP inis (Homebrew, distro-packaged) — opt-in per file.
-    # Reads 'which -a php' on fd 3 so gum confirm inside the loop body can
+    # Reads 'type -ap php' on fd 3 so gum confirm inside the loop body can
     # read from the real stdin without swallowing the remaining PHP paths.
     echo ""
     echo "🔍 Scanning Homebrew / system PHP inis on PATH…"
@@ -31167,29 +31907,29 @@ cove_memory_set() {
         echo "   • $ini (current: ${current:-unset})"
 
         if ! [ -w "$ini" ]; then
-            gum style --faint "     (not writable by this user — skipping. Run: sudo sed -i.bak -E 's|^[[:space:]]*memory_limit[[:space:]]*=.*|memory_limit = ${value}|' \"$ini\")"
+            gum style --faint "     (not writable by this user — skipping. Run: sudo sed -i.bak -E 's|^[[:space:]]*memory_limit[[:space:]]*=.*|memory_limit = ${target_value}|' \"$ini\")"
             continue
         fi
 
         local do_update=false
         if [ "$auto_yes" = true ]; then
             do_update=true
-        elif gum confirm "     Update this ini's memory_limit to ${value}?"; then
+        elif gum confirm "     Update this ini's memory_limit to ${target_value}?"; then
             do_update=true
         fi
 
-        if $do_update; then
+        if $do_update && [ -n "$target_value" ]; then
             if grep -qE "^[[:space:]]*memory_limit[[:space:]]*=" "$ini"; then
-                sed -i.bak -E "s|^[[:space:]]*memory_limit[[:space:]]*=.*|memory_limit = ${value}|" "$ini"
+                sed -i.bak -E "s|^[[:space:]]*memory_limit[[:space:]]*=.*|memory_limit = ${target_value}|" "$ini"
             else
-                echo "memory_limit = ${value}" >> "$ini"
+                echo "memory_limit = ${target_value}" >> "$ini"
             fi
             rm -f "${ini}.bak"
             gum style --foreground green "     ✓ Updated"
         else
             gum style --faint "     (skipped)"
         fi
-    done 3< <(which -a php 2>/dev/null)
+    done 3< <(type -ap php 2>/dev/null)
 
     echo ""
     gum style --foreground green "✅ Done. Run 'cove memory' to verify."
@@ -32543,12 +33283,12 @@ cove_php() {
         "URL: $warm_url"
 }
 
-# Laravel sites whose .env APP_URL is their own Cove address (on whatever
+# Laravel sites (PHP, Go or Rust) whose .env APP_URL is their own Cove address (on whatever
 # port), so it should follow a port change; one set by hand is left alone.
 laravel_sites_following_port() {
     local d name url
     for d in "$SITES_DIR"/*.localhost; do
-        site_is_laravel "$d" && [ -f "$d/.env" ] || continue
+        { site_is_laravel "$d" || site_is_laravel_native "$d"; } && [ -f "$d/.env" ] || continue
         name=$(basename "$d" .localhost)
         url=$(laravel_env_get "$d" APP_URL)
         [[ "$url" =~ ^https://$name\.localhost(:[0-9]+)?/?$ ]] && echo "$name"
@@ -32569,7 +33309,8 @@ update_laravel_site_urls_for_port_change() {
             rebuild="$rebuild $name"
         fi
         if COVE_ENV_SET="$set}" laravel_env_set "$d/.env"; then
-            laravel_artisan "$d" config:clear >/dev/null 2>&1 || true
+            # A Go or Rust app's laravel dev restarts on its own when .env changes.
+            site_is_laravel "$d" && { laravel_artisan "$d" config:clear >/dev/null 2>&1 || true; }
             echo "   • $name.localhost (Laravel): APP_URL → $(url_for "$name.localhost")"
         fi
     done
@@ -33072,6 +33813,7 @@ cove_proxy_list() {
             local domain=""
             local target=""
             local tls="internal"
+            local key value
 
             # Read the config file
             while IFS='=' read -r key value; do
@@ -34160,6 +34902,21 @@ cove_rename() {
         if [ -n "$old_db_name" ]; then
             echo "   - Dropping old database '$old_db_name'..."
             MYSQL_PWD="$DB_PASSWORD" mysql -u "$DB_USER" -e "DROP DATABASE IF EXISTS \`$old_db_name\`;"
+        fi
+    elif site_is_laravel_native "$new_site_dir"; then
+        # A Go or Rust app's: the same, through DATABASE_URL.
+        source_config
+        local old_native_db
+        old_native_db=$(laravel_native_cove_db "$new_site_dir" "$old_name")
+        if ! laravel_take_database "$new_site_dir" "$old_name" "$new_name" >/dev/null; then
+            gum style --foreground red "❌ Error: Failed to copy the site's database. Aborting; old database left intact."
+            _cove_rename_abort
+        fi
+        laravel_retarget "$new_site_dir" "$old_name" "$new_name" "$old_site_dir" || \
+            gum style --foreground yellow "⚠️  Could not update APP_URL in .env; verify it under the new name."
+        if [ -n "$old_native_db" ]; then
+            echo "   - Dropping old database '${old_native_db#* }'..."
+            cove_server_db_drop "${old_native_db%% *}" "${old_native_db#* }"
         fi
     elif site_is_laravel "$new_site_dir"; then
         # A Laravel site's database follows the name only when it is the one
@@ -35339,6 +36096,11 @@ snapshot_create() {
             fi
             rm -f "$dest/.dump-err"
             chmod 600 "$dest/db.sql"
+        elif site_is_laravel_native "$site_dir"; then
+            # A Go or Rust app's SQLite file is in the folder; a server's
+            # database isn't in snapshots yet.
+            laravel_native_cove_db "$site_dir" "$site_name" >/dev/null && \
+                echo "   ⚠️  This app's database is on Cove's $(laravel_native_cove_db "$site_dir" "$site_name" | awk '{print ($1 == "pgsql" ? "PostgreSQL" : "MariaDB")}'), which snapshots of a Laravel for Go or Rust app don't hold yet: the snapshot has the files only." >&2
         else
             case "$(laravel_env_get "$site_dir" DB_CONNECTION)" in
                 mysql|mariadb|pgsql) echo "   ⚠️  .env names a database Cove didn't make for this site, so the snapshot holds the files only." >&2 ;;
@@ -38260,6 +39022,8 @@ cove_uninstall() {
             if [ -f "$sd/public/wp-config.php" ]; then
                 db=$(wp_site_db "$sd")
                 if [ -n "$db" ] && ! cove_db_is_sites "$db" "$s"; then hand="$db"; db=""; fi
+            elif site_is_laravel_native "$sd"; then
+                read -r server db <<< "$(laravel_native_cove_db "$sd" "$s")"
             elif site_is_laravel "$sd" && db=$(laravel_cove_db "$sd" "$s"); then
                 server=$(laravel_db_server "$sd")
             else
@@ -38951,10 +39715,13 @@ cove_wsl_hosts() {
                 site_hostname=$(basename "$site_path")
                 hostnames="$hostnames $site_hostname"
                 
-                # Also add any custom mappings
+                # Also add any custom mappings (skipping wildcards and --public ones)
                 if [ -f "$site_path/mappings" ]; then
                     while IFS= read -r mapping || [ -n "$mapping" ]; do
-                        if [ -n "$mapping" ]; then
+                        if [ -n "$mapping" ] && [[ "$mapping" != \*.* ]]; then
+                            if [ -f "$site_path/public_mappings" ] && grep -Fixq -- "$mapping" "$site_path/public_mappings"; then
+                                continue
+                            fi
                             hostnames="$hostnames $mapping"
                         fi
                     done < "$site_path/mappings"
