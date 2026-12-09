@@ -220,7 +220,7 @@ cove_health() {
         for sp in "$SITES_DIR"/*; do
             [ -d "$sp" ] || continue
             bn=$(basename "$sp")
-            if [ ! -d "$sp/public" ] && [ ! -f "$CUSTOM_CADDY_DIR/$bn" ]; then
+            if [ ! -d "$sp/public" ] && [ ! -f "$CUSTOM_CADDY_DIR/$bn" ] && ! site_is_laravel_native "$sp"; then
                 zombies=$((zombies+1)); zlist="$zlist $bn"
             fi
         done
@@ -283,7 +283,7 @@ cove_health() {
                 drifted_php=$((drifted_php+1))
                 warn=$((warn+1))
             fi
-        done < <(which -a php 2>/dev/null)
+        done < <(type -ap php 2>/dev/null)
         [ "$drifted_php" -eq 0 ] && [ -n "$seen_php" ] && echo "  ✅ PHP memory_limit aligned ($cove_mem)"
     fi
 

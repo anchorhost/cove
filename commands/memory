@@ -142,7 +142,7 @@ cove_memory_show() {
         echo "       php.ini       = ${php_ini:-<none>}"
         echo "       memory_limit  = ${php_mem:-unknown}"
         found=true
-    done < <(which -a php 2>/dev/null)
+    done < <(type -ap php 2>/dev/null)
     if ! $found; then
         echo "   (no 'php' binary on PATH)"
     fi
@@ -206,7 +206,7 @@ cove_memory_set() {
     regenerate_caddyfile
 
     # 3) External PHP inis (Homebrew, distro-packaged) — opt-in per file.
-    # Reads 'which -a php' on fd 3 so gum confirm inside the loop body can
+    # Reads 'type -ap php' on fd 3 so gum confirm inside the loop body can
     # read from the real stdin without swallowing the remaining PHP paths.
     echo ""
     echo "🔍 Scanning Homebrew / system PHP inis on PATH…"
@@ -258,7 +258,7 @@ cove_memory_set() {
         else
             gum style --faint "     (skipped)"
         fi
-    done 3< <(which -a php 2>/dev/null)
+    done 3< <(type -ap php 2>/dev/null)
 
     echo ""
     gum style --foreground green "✅ Done. Run 'cove memory' to verify."

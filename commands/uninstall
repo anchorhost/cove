@@ -195,6 +195,8 @@ cove_uninstall() {
             if [ -f "$sd/public/wp-config.php" ]; then
                 db=$(wp_site_db "$sd")
                 if [ -n "$db" ] && ! cove_db_is_sites "$db" "$s"; then hand="$db"; db=""; fi
+            elif site_is_laravel_native "$sd"; then
+                read -r server db <<< "$(laravel_native_cove_db "$sd" "$s")"
             elif site_is_laravel "$sd" && db=$(laravel_cove_db "$sd" "$s"); then
                 server=$(laravel_db_server "$sd")
             else

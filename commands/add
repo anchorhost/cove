@@ -907,7 +907,7 @@ cove_add_laravel_native() {
     # Its port (laravel_dev_start writes it into .env too, so a laravel dev
     # run by hand listens there), then laravel dev as the site's dev worker.
     if ! laravel_app_port "$site_name" >/dev/null; then
-        gum style --foreground yellow "⚠️  No free port between 9100 and 9999 for the app; free one, then: cove laravel $site_name dev on"
+        gum style --foreground yellow "⚠️  No free port between 10100 and 10999 for the app; free one, then: cove laravel $site_name dev on"
         return 0
     fi
     echo "dev" > "$site_dir/laravel_workers"

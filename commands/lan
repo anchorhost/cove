@@ -6,7 +6,7 @@ LAN_START_PORT=8443
 
 # Get the next available LAN port
 get_next_lan_port() {
-    local port=$LAN_START_PORT
+    local port=$LAN_START_PORT taken
     if [ -f "$LAN_PORTS_FILE" ]; then
         # Find the highest port in use and add 1
         local max_port
@@ -15,6 +15,10 @@ get_next_lan_port() {
             port=$((max_port + 1))
         fi
     fi
+    taken=$(cove_taken_ports)
+    while printf '%s\n' "$taken" | grep -qx "$port" || (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; do
+        port=$((port + 1))
+    done
     echo "$port"
 }
 

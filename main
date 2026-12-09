@@ -2483,17 +2483,26 @@ laravel_native_version() {
     esac
 }
 
+# Every internal port Cove has already assigned across sites (Go/Rust apps,
+# Reverb, Tailscale, LAN) plus Tailscale's fixed dashboard/mail/db ports.
+cove_taken_ports() {
+    printf '%s\n' 9900 9901 9902
+    cat "$SITES_DIR"/*.localhost/app_port "$SITES_DIR"/*.localhost/reverb_port "$SITES_DIR"/*.localhost/tailscale_port 2>/dev/null
+    sed -n 's/^port=//p' "$SITES_DIR"/*.localhost/lan_config 2>/dev/null
+    [ -f "$COVE_DIR/lan_ports" ] && cut -d'=' -f2 "$COVE_DIR/lan_ports" 2>/dev/null
+}
+
 # The local port a Go or Rust app listens on, kept in the site's app_port
 # (one of Cove's own files, so a clone gets a port of its own): the one it
-# has, else the first from 9100 up that no other site has and nothing
-# answers on. $2 "peek" only reads it.
+# has, else the first from 10100 up that no other site or service has and
+# nothing answers on. $2 "peek" only reads it.
 laravel_app_port() {
     local site_dir="$SITES_DIR/$1.localhost" port taken
     port=$(cat "$site_dir/app_port" 2>/dev/null)
     if [[ "$port" =~ ^[0-9]+$ ]]; then echo "$port"; return 0; fi
     [ "${2:-}" = peek ] && return 1
-    taken=$(cat "$SITES_DIR"/*.localhost/app_port 2>/dev/null)
-    for port in $(seq 9100 9999); do
+    taken=$(cove_taken_ports)
+    for port in $(seq 10100 10999); do
         printf '%s\n' "$taken" | grep -qx "$port" && continue
         (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null && continue
         echo "$port" > "$site_dir/app_port" || return 1
@@ -2883,7 +2892,7 @@ cove_required_hosts() {
         # and no custom directive isn't a servable site (e.g. the
         # logs/-only skeleton left by a reload racing a delete) —
         # adding its hosts entry back would undo the delete's cleanup.
-        if [ ! -d "$site_path/public" ] && [ ! -f "$CUSTOM_CADDY_DIR/$host_site_name" ]; then
+        if [ ! -d "$site_path/public" ] && [ ! -f "$CUSTOM_CADDY_DIR/$host_site_name" ] && ! site_is_laravel_native "$site_path"; then
             continue
         fi
         # A folder name is a hostname only if it looks like one; any
@@ -4642,7 +4651,7 @@ prune_delete_tombstones() {
     for ts in "$tombstone_dir"/*; do
         [ -e "$ts" ] || continue
         ts_site="$SITES_DIR/$(basename "$ts")"
-        if [ -d "$ts_site" ] && [ ! -d "$ts_site/public" ]; then
+        if [ -d "$ts_site" ] && [ ! -d "$ts_site/public" ] && ! site_is_laravel_native "$ts_site"; then
             rm -rf "$ts_site"
         fi
         rm -f "$ts"
@@ -5364,7 +5373,7 @@ EOM
                 # no custom directive. Notably the logs/-only skeleton Caddy
                 # re-creates when a reload races a delete — emitting a block
                 # for it would resurrect the deleted site on every reload.
-                if [ ! -d "$site_path/public" ] && [ ! -f "$CUSTOM_CADDY_DIR/$site_name" ]; then
+                if [ ! -d "$site_path/public" ] && [ ! -f "$CUSTOM_CADDY_DIR/$site_name" ] && ! site_is_laravel_native "$site_path"; then
                     continue
                 fi
 
@@ -5518,7 +5527,8 @@ EOM
         echo "# --- Tailscale Port-Based Access ---" >> "$CADDYFILE_PATH"
         echo "" >> "$CADDYFILE_PATH"
         
-        local ts_port=9001
+        local ts_port=9001 ts_reserved
+        ts_reserved=$(printf '%s\n' 9900 9901 9902; cat "$SITES_DIR"/*.localhost/app_port "$SITES_DIR"/*.localhost/reverb_port 2>/dev/null; sed -n 's/^port=//p' "$SITES_DIR"/*.localhost/lan_config 2>/dev/null)
         
         # Add a server block for each site on a unique port
         if [ -d "$SITES_DIR" ]; then
@@ -5530,9 +5540,13 @@ EOM
                     site_base_name=$(echo "$site_name" | sed 's/\.localhost$//')
 
                     # Same skip as the main site loop: not a servable site.
-                    if [ ! -d "$site_path/public" ] && [ ! -f "$CUSTOM_CADDY_DIR/$site_name" ]; then
+                    if [ ! -d "$site_path/public" ] && [ ! -f "$CUSTOM_CADDY_DIR/$site_name" ] && ! site_is_laravel_native "$site_path"; then
                         continue
                     fi
+
+                    while printf '%s\n' "$ts_reserved" | grep -qx "$ts_port"; do
+                        ((ts_port++))
+                    done
 
                     # Check if this site has a simple reverse_proxy directive
                     local directive_file="$CUSTOM_CADDY_DIR/$site_name"

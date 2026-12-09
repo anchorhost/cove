@@ -48,7 +48,7 @@ laravel_reverb_port() {
     local site_dir="$SITES_DIR/$1.localhost" port taken
     port=$(cat "$site_dir/reverb_port" 2>/dev/null)
     if [[ "$port" =~ ^[0-9]+$ ]]; then echo "$port"; return 0; fi
-    taken=$(cat "$SITES_DIR"/*.localhost/reverb_port 2>/dev/null)
+    taken=$(cove_taken_ports)
     for port in $(seq 8080 8999); do
         printf '%s\n' "$taken" | grep -qx "$port" && continue
         (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null && continue
@@ -561,7 +561,7 @@ cove_laravel() {
                 # made elsewhere) gets one, and Caddy has to learn it.
                 local new_port=false
                 if [ "$kind" = "dev" ] && ! laravel_app_port "$site_name" peek >/dev/null; then
-                    laravel_app_port "$site_name" >/dev/null || { gum style --foreground red "❌ Error: No free port between 9100 and 9999 for the app."; exit 1; }
+                    laravel_app_port "$site_name" >/dev/null || { gum style --foreground red "❌ Error: No free port between 10100 and 10999 for the app."; exit 1; }
                     new_port=true
                 fi
                 if [ "$built" = "pending" ]; then
