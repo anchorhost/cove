@@ -199,7 +199,7 @@ lane_a() {
             res "$c" install PASS
         else
             res "$c" install FAIL
-            for k in add_latest add_pinned add_plain add_from clone rename login login_rewrite import pull delete status health mailpit mail mcp laravel logrotate loopback public_mappings xdebug reboot xdebug_boot uninstall; do res "$c" "$k" SKIP; done
+            for k in add_latest add_pinned add_plain add_from clone rename login login_rewrite import pull delete status health mailpit mail mcp laravel logrotate loopback public_mappings memory snapshot xdebug reboot xdebug_boot uninstall; do res "$c" "$k" SKIP; done
             return
         fi
 
@@ -520,6 +520,11 @@ grep -q '^DB_DATABASE=cove_lvm2$' /root/Cove/Sites/lvm2.localhost/.env || fail "
 dbs | grep -qx cove_lvm2 || fail "no cove_lvm2 database"
 cove delete lvm2 --force >/dev/null 2>&1 || fail "delete"
 if dbs | grep -qx cove_lvm2; then fail "delete left cove_lvm2"; fi
+# Laravel for Go without toolchains fails cleanly before creating site or DB
+if cove add gocheck laravel --go --database=mysql >/tmp/lv-go.log 2>&1; then fail "laravel --go succeeded without toolchains"; fi
+grep -q 'needs tools' /tmp/lv-go.log || fail "laravel --go error missing toolchain guidance: $(tail -n 5 /tmp/lv-go.log)"
+[ ! -d /root/Cove/Sites/gocheck.localhost ] || fail "laravel --go left site dir behind"
+if dbs | grep -qx cove_gocheck; then fail "laravel --go left cove_gocheck database behind"; fi
 exit 0
 LARAVELCHECK
         then
@@ -695,6 +700,81 @@ PUBLICMAPS
             res "$c" public_mappings PASS
         else
             res "$c" public_mappings FAIL
+        fi
+
+        # Memory limit & health drift check: with an active proxy (regression
+        # for the proxy reader clobbering `value` and blanking external inis),
+        # cove health flags a lower-limit php on PATH, cove memory set updates
+        # Cove's ini, Caddyfile, and the external ini cleanly, and health clears.
+        if cx "$c" bash -s <<'MEMCHECK'
+fail() { echo "memory: $*" >&2; exit 1; }
+cleanup() {
+    cove proxy delete memcheck --force >/dev/null 2>&1 || true
+    rm -rf /tmp/mem-bin /tmp/mem.log /tmp/mem-health.log
+}
+trap cleanup EXIT
+mkdir -p /tmp/mem-bin
+printf '[PHP]\nmemory_limit = 128M\n' > /tmp/mem-bin/php.ini
+cat > /tmp/mem-bin/php <<'FAKEPHP'
+#!/bin/bash
+ini=/tmp/mem-bin/php.ini
+if [ "$1" = "--ini" ]; then
+    echo "Loaded Configuration File:         $ini"
+    exit 0
+fi
+if [ "$1" = "-r" ]; then
+    case "$2" in
+        *memory_limit*) awk -F'=' '/^[[:space:]]*memory_limit[[:space:]]*=/{gsub(/^[[:space:]]+|[[:space:]]+$/, "", $2); v=$2} END{print v}' "$ini" ;;
+        *PHP_VERSION*)  echo "8.4.0" ;;
+    esac
+    exit 0
+fi
+exit 0
+FAKEPHP
+chmod +x /tmp/mem-bin/php
+cove proxy add memcheck memcheck.localhost 127.0.0.1:19999 --force >/tmp/mem.log 2>&1 || fail "proxy add: $(tail -n 5 /tmp/mem.log)"
+PATH="/tmp/mem-bin:$PATH" cove health >/tmp/mem-health.log 2>&1 || true
+grep -q 'has memory_limit = 128M' /tmp/mem-health.log || fail "health missed 128M drift: $(tail -n 15 /tmp/mem-health.log)"
+PATH="/tmp/mem-bin:$PATH" cove memory set 2G </dev/null >/tmp/mem.log 2>&1 || fail "memory set 2G: $(tail -n 8 /tmp/mem.log)"
+grep -qE '^[[:space:]]*memory_limit[[:space:]]*=[[:space:]]*2G$' /root/Cove/php.ini || fail "Cove php.ini not updated to 2G"
+grep -q 'php_ini memory_limit 2G' /root/Cove/Caddyfile || fail "Caddyfile not updated to 2G"
+grep -qE '^[[:space:]]*memory_limit[[:space:]]*=[[:space:]]*2G$' /tmp/mem-bin/php.ini || fail "external php.ini blanked or not 2G: $(cat /tmp/mem-bin/php.ini)"
+PATH="/tmp/mem-bin:$PATH" cove health >/tmp/mem-health.log 2>&1 || true
+grep -q 'has memory_limit = 128M' /tmp/mem-health.log && fail "health still warns after sync"
+grep -q 'PHP memory_limit aligned (2G)' /tmp/mem-health.log || fail "health missing aligned line: $(tail -n 15 /tmp/mem-health.log)"
+cove memory set 1G </dev/null >/tmp/mem.log 2>&1 || fail "memory restore 1G: $(tail -n 5 /tmp/mem.log)"
+exit 0
+MEMCHECK
+        then
+            res "$c" memory PASS
+        else
+            res "$c" memory FAIL
+        fi
+
+        # Snapshots: create, mutate both a file and a DB option, restore,
+        # confirm both rolled back and clean up the snapshots.
+        if cx "$c" bash -s <<'SNAPCHECK'
+fail() { echo "snapshot: $*" >&2; exit 1; }
+orig_title=$(cove wp alpha option get blogname 2>/dev/null)
+[ -n "$orig_title" ] || fail "couldn't read alpha blogname"
+snap_id=$(cove snapshot alpha create --note="matrix" --format=json 2>/tmp/snap.err | sed -n 's/.*"id":"\([^"]*\)".*/\1/p' | tail -1)
+[ -n "$snap_id" ] || fail "snapshot create failed: $(tail -n 5 /tmp/snap.err)"
+cove snapshot alpha list 2>/dev/null | grep -q "$snap_id" || fail "snapshot $snap_id not in list"
+echo "mutated" > /root/Cove/Sites/alpha.localhost/public/matrix-snap-test.txt
+cove wp alpha option update blogname "Matrix Mutated" >/dev/null 2>&1 || fail "wp option update failed"
+safety_id=$(cove snapshot alpha restore "$snap_id" --format=json 2>/tmp/snap.err | sed -n 's/.*"safety":"\([^"]*\)".*/\1/p' | tail -1)
+[ -n "$safety_id" ] || fail "snapshot restore failed: $(tail -n 5 /tmp/snap.err)"
+[ ! -e /root/Cove/Sites/alpha.localhost/public/matrix-snap-test.txt ] || fail "mutated file survived restore"
+after_title=$(cove wp alpha option get blogname 2>/dev/null)
+[ "$after_title" = "$orig_title" ] || fail "blogname '$after_title' != '$orig_title' after restore"
+cove snapshot alpha delete "$snap_id" >/dev/null 2>&1 || fail "delete $snap_id failed"
+cove snapshot alpha delete "$safety_id" >/dev/null 2>&1 || fail "delete safety $safety_id failed"
+exit 0
+SNAPCHECK
+        then
+            res "$c" snapshot PASS
+        else
+            res "$c" snapshot FAIL
         fi
 
         # Xdebug: without a terminal `cove xdebug on` names the packages to
