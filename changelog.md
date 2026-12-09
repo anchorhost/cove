@@ -1,6 +1,8 @@
 # Changelog
 
-## [Unreleased]
+## [2.8] - 2026-12-09
+
+Cove adds beta support for Laravel for Go and Laravel for Rust (`cove add myapp laravel --go|--rust`) and `--public` domain mappings that stay out of `/etc/hosts` for real preview domains behind your own tunnel. `cove health` now catches PHP `memory_limit` drift after Homebrew or system PHP upgrades, and `cove memory set` no longer blanks external `php.ini` files when proxies are configured.
 
 ### ✨ New Features
 
@@ -10,11 +12,12 @@
 
 ### 🛠️ Improvements & Changes
 
-* **`cove health` catches PHP `memory_limit` drift:** when a Homebrew or system `php` on `PATH` has a lower `memory_limit` than `~/Cove/php.ini` (for example after `brew upgrade php` moves to a new minor version with a fresh `128M` ini), `cove health` warns and points to `cove memory set`.
+* **`cove health` catches PHP `memory_limit` drift:** when a Homebrew or system `php` on `PATH` has a lower `memory_limit` than `~/Cove/php.ini` (for example after `brew upgrade php` moves to a new minor version with a fresh `128M` ini), `cove health` warns and points to `cove memory set`. Both `cove health` and `cove memory` now discover `php` binaries via bash's built-in `type -ap` instead of external `which`.
 
 ### 🔒 Security & Bug Fixes
 
 * **`cove memory set` no longer blanks external `php.ini` files when proxies are configured:** `regenerate_caddyfile` read proxy config files with `read -r key value` without declaring `key` and `value` local, which clobbered `cove_memory_set`'s `value` variable to empty right before writing `memory_limit =` into Homebrew and system `php.ini` files. Both proxy readers now declare `local key value`, and `cove_memory_set` guards against empty writes.
+* **No more port collisions across internal services:** Laravel Go/Rust apps now allocate ports from `10100–10999` instead of `9100–9999` (which overlapped `cove tailscale`'s `9001+` and `9900–9902`), and all internal port allocators (`app_port`, `reverb_port`, `tailscale_port`, `lan_config`) cross-check each other before claiming a port. Laravel Go/Rust sites without a `public/` folder are also no longer skipped by `regenerate_caddyfile`/`cove_required_hosts` or flagged as zombie directories by `cove health`, and `cove uninstall --purge` now verifies their MariaDB/PostgreSQL databases too.
 
 ## [2.7] - 2026-12-01
 
