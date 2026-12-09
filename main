@@ -2434,7 +2434,7 @@ cove_redis_site_env() {
 # webroot Cove serves anyway. Cove's own files share that folder: these are
 # listed in the app's .gitignore, never copied by clone or snapshot, and
 # never replaced by a restore.
-COVE_SITE_OWN="logs private history php_version xdebug mappings multisite twin tailscale_port lan_config laravel_workers reverb_port"
+COVE_SITE_OWN="logs private history php_version xdebug mappings public_mappings multisite twin tailscale_port lan_config laravel_workers reverb_port"
 
 site_is_laravel() {
     [ -f "$1/artisan" ] && [ -f "$1/bootstrap/app.php" ] && [ -f "$1/public/index.php" ]
@@ -2781,6 +2781,11 @@ cove_required_hosts() {
                 # loopback natively, so a "*.name" line would be inert
                 # — and would prompt for sudo on every reload.
                 if [ -n "$mapping" ] && [[ "$mapping" != \*.* ]]; then
+                    # Public previews resolve through their real DNS provider.
+                    # Keep the Caddy alias, but never shadow it with loopback.
+                    if [ -f "$site_path/public_mappings" ] && grep -Fxq -- "$mapping" "$site_path/public_mappings"; then
+                        continue
+                    fi
                     # Checked again on the way to a root-written
                     # file: the mappings file sits where a site's
                     # own PHP can rewrite it, and a line holding
@@ -20469,9 +20474,10 @@ display_command_help() {
             echo "Pair with 'cove login <site> --url=<subsite-url>' to log in to one."
             ;;
         mappings)
-            echo "Usage: cove mappings <site> [add|remove] [domain]"
+            echo "Usage: cove mappings <site> [add|remove] [domain] [--public]"
             echo ""
             echo "Manage additional domain mappings for a site."
+            echo "Add --public to keep a mapping out of /etc/hosts (external DNS)."
             echo "Mappings allow a single site to be served from multiple domains."
             echo "A leading '*.' (quoted: '*.mysite.localhost') answers on every subdomain."
             ;;
