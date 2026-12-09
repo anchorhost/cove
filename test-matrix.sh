@@ -199,7 +199,7 @@ lane_a() {
             res "$c" install PASS
         else
             res "$c" install FAIL
-            for k in add_latest add_pinned add_plain add_from clone rename login login_rewrite import pull delete status health mailpit mail mcp laravel logrotate loopback xdebug reboot xdebug_boot uninstall; do res "$c" "$k" SKIP; done
+            for k in add_latest add_pinned add_plain add_from clone rename login login_rewrite import pull delete status health mailpit mail mcp laravel logrotate loopback public_mappings xdebug reboot xdebug_boot uninstall; do res "$c" "$k" SKIP; done
             return
         fi
 
@@ -642,6 +642,59 @@ LOOPBACK
             res "$c" loopback PASS
         else
             res "$c" loopback FAIL
+        fi
+
+        # Public mappings (#11): --public keeps a Caddy alias without putting
+        # the domain in /etc/hosts; converting an existing mapping prunes its
+        # hosts line, reload doesn't put it back, bad flags fail without writes,
+        # and remove cleans both files.
+        if cx "$c" bash -s <<'PUBLICMAPS'
+fail() { echo "public_mappings: $*" >&2; exit 1; }
+S=/root/Cove/Sites/alpha.localhost
+# 1. Regular mapping gets both Caddyfile and /etc/hosts
+cove mappings alpha add local-alias.test >/tmp/pm.log 2>&1 || fail "add local: $(tail -n 5 /tmp/pm.log)"
+grep -qxF 'local-alias.test' "$S/mappings" || fail "local-alias.test missing from mappings"
+grep -q 'local-alias.test' /root/Cove/Caddyfile || fail "local-alias.test missing from Caddyfile"
+grep -qE '^127\.0\.0\.1[[:space:]]+local-alias\.test$' /etc/hosts || fail "local-alias.test missing from /etc/hosts"
+# 2. Converting an existing mapping to --public is idempotent and prunes /etc/hosts
+cove mappings alpha add local-alias.test --public >/tmp/pm.log 2>&1 || fail "convert to public: $(tail -n 5 /tmp/pm.log)"
+cove mappings alpha add local-alias.test --public >/tmp/pm.log 2>&1 || fail "re-convert to public: $(tail -n 5 /tmp/pm.log)"
+[ "$(grep -cxF 'local-alias.test' "$S/mappings")" = 1 ] || fail "duplicate in mappings after convert"
+[ "$(grep -cxF 'local-alias.test' "$S/public_mappings")" = 1 ] || fail "duplicate in public_mappings after convert"
+grep -qE '^127\.0\.0\.1[[:space:]]+local-alias\.test$' /etc/hosts && fail "local-alias.test left in /etc/hosts after convert"
+cove mappings alpha 2>&1 | grep -q 'local-alias.test (public)' || fail "list doesn't label public mapping"
+# 3. Fresh --public mapping answers in Caddy without touching /etc/hosts (even after reload)
+cove mappings alpha add preview.example.test --public >/tmp/pm.log 2>&1 || fail "add public: $(tail -n 5 /tmp/pm.log)"
+grep -qxF 'preview.example.test' "$S/mappings" || fail "preview.example.test missing from mappings"
+grep -qxF 'preview.example.test' "$S/public_mappings" || fail "preview.example.test missing from public_mappings"
+grep -q 'preview.example.test' /root/Cove/Caddyfile || fail "preview.example.test missing from Caddyfile"
+grep -q 'preview.example.test' /etc/hosts && fail "preview.example.test added to /etc/hosts"
+cove reload >/tmp/pm.log 2>&1 || fail "reload: $(tail -n 5 /tmp/pm.log)"
+grep -q 'local-alias.test\|preview.example.test' /etc/hosts && fail "reload re-added public mapping to /etc/hosts"
+code=000
+for i in $(seq 1 10); do
+    code=$(curl -sk -o /dev/null -w '%{http_code}' --max-time 10 --resolve preview.example.test:443:127.0.0.1 https://preview.example.test/)
+    case "$code" in 200|301|302) break ;; esac
+    sleep 1
+done
+case "$code" in 200|301|302) ;; *) fail "preview.example.test answered $code" ;; esac
+# 4. Bad flags rejected without writes
+if cove mappings alpha add bad.example.test --typo >/tmp/pm.log 2>&1; then fail "unknown flag accepted"; fi
+grep -q 'bad.example.test' "$S/mappings" && fail "bad.example.test written on unknown flag"
+if cove mappings alpha remove preview.example.test --public >/tmp/pm.log 2>&1; then fail "--public accepted on remove"; fi
+grep -qxF 'preview.example.test' "$S/mappings" || fail "preview.example.test removed on bad remove flag"
+# 5. Remove cleans both files and Caddyfile
+cove mappings alpha remove local-alias.test >/tmp/pm.log 2>&1 || fail "remove local-alias: $(tail -n 5 /tmp/pm.log)"
+cove mappings alpha remove preview.example.test >/tmp/pm.log 2>&1 || fail "remove preview: $(tail -n 5 /tmp/pm.log)"
+grep -q 'local-alias.test\|preview.example.test' "$S/mappings" && fail "mappings still has removed domains"
+[ ! -f "$S/public_mappings" ] || fail "empty public_mappings file left behind"
+grep -q 'preview.example.test' /root/Cove/Caddyfile && fail "preview.example.test left in Caddyfile"
+exit 0
+PUBLICMAPS
+        then
+            res "$c" public_mappings PASS
+        else
+            res "$c" public_mappings FAIL
         fi
 
         # Xdebug: without a terminal `cove xdebug on` names the packages to
