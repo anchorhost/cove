@@ -1,12 +1,6 @@
 cove_mappings() {
     local site_name="$1"
-    local action="$2"
-    local domain="$3"
-    local mapping_mode="${4:-}"
-    if [ -n "$mapping_mode" ] && { [ "$action" != "add" ] || [ "$mapping_mode" != "--public" ]; }; then
-        echo "Error: --public is supported only with mappings add." >&2
-        return 1
-    fi
+    local action="${2:-}"
 
     # --- 1. Validation ---
     if [ -z "$site_name" ]; then
@@ -25,13 +19,25 @@ cove_mappings() {
 
     # --- 2. List Mappings (Default Action) ---
     if [ -z "$action" ] || [ "$action" == "list" ]; then
+        if [ $# -gt 2 ]; then
+            gum style --foreground red "❌ Error: Unexpected argument '$3'."
+            echo "Usage: cove mappings <site> [add|remove] [domain] [--public]"
+            exit 1
+        fi
         echo "🔎 Checking domain mappings for $site_name..."
         
         if [ ! -f "$mappings_file" ] || [ ! -s "$mappings_file" ]; then
              gum style --border normal --margin "1" --padding "1 2" --border-foreground 212 "ℹ️  No additional mappings found." "Main domain: $site_name.localhost"
         else
-            local content
-            content=$(cat "$mappings_file")
+            local content="" line
+            while IFS= read -r line || [ -n "$line" ]; do
+                [ -n "$line" ] || continue
+                if [ -f "$public_file" ] && grep -Fixq -- "$line" "$public_file"; then
+                    content+="${content:+$'\n'}$line (public)"
+                else
+                    content+="${content:+$'\n'}$line"
+                fi
+            done < "$mappings_file"
             gum style --border normal --margin "1" --padding "1 2" --border-foreground 212 "📂 Domain Mappings ($site_name)" "" "$content"
         fi
         return 0
@@ -39,6 +45,30 @@ cove_mappings() {
 
     # --- 3. Add Mapping ---
     if [ "$action" == "add" ]; then
+        local domain="" is_public=false arg
+        shift 2
+        for arg in "$@"; do
+            case "$arg" in
+                --public)
+                    is_public=true
+                    ;;
+                -*)
+                    gum style --foreground red "❌ Error: Unknown option '$arg'."
+                    echo "Usage: cove mappings <site> [add|remove] [domain] [--public]"
+                    exit 1
+                    ;;
+                *)
+                    if [ -z "$domain" ]; then
+                        domain="$arg"
+                    else
+                        gum style --foreground red "❌ Error: Unexpected argument '$arg'."
+                        echo "Usage: cove mappings <site> [add|remove] [domain] [--public]"
+                        exit 1
+                    fi
+                    ;;
+            esac
+        done
+
         if [ -z "$domain" ]; then
             gum style --foreground red "❌ Error: Please specify a domain to add."
             exit 1
@@ -52,10 +82,13 @@ cove_mappings() {
         fi
 
         # Simple validation: prevent duplicates
-        if [ -f "$mappings_file" ] && grep -Fxq "$domain" "$mappings_file"; then
-            if [ "$mapping_mode" == "--public" ]; then
-                if ! grep -Fxq -- "$domain" "$public_file" 2>/dev/null; then
+        if [ -f "$mappings_file" ] && grep -Fixq -- "$domain" "$mappings_file"; then
+            if [ "$is_public" = true ]; then
+                if ! grep -Fixq -- "$domain" "$public_file" 2>/dev/null; then
                     echo "$domain" >> "$public_file" || return 1
+                    echo "✅ Marked mapping as public: $domain"
+                else
+                    gum style --foreground yellow "⚠️  Domain '$domain' is already a public mapping on this site."
                 fi
                 prune_etc_hosts "$domain"
                 return 0
@@ -71,22 +104,35 @@ cove_mappings() {
         fi
 
         # Create file if not exists and append
-        if [ "$mapping_mode" == "--public" ]; then
-            if ! grep -Fxq -- "$domain" "$public_file" 2>/dev/null; then
+        if [ "$is_public" = true ]; then
+            if ! grep -Fixq -- "$domain" "$public_file" 2>/dev/null; then
                 echo "$domain" >> "$public_file" || return 1
             fi
+            echo "$domain" >> "$mappings_file" || return 1
+            echo "✅ Added public mapping: $domain"
+            regenerate_caddyfile
+            prune_etc_hosts "$domain"
+        else
+            echo "$domain" >> "$mappings_file" || return 1
+            echo "✅ Added mapping: $domain"
+            regenerate_caddyfile
+            update_etc_hosts
         fi
-        echo "$domain" >> "$mappings_file" || return 1
-        echo "✅ Added mapping: $domain"
-        
-        regenerate_caddyfile
-        update_etc_hosts
-        [ "$mapping_mode" != "--public" ] || prune_etc_hosts "$domain"
         return 0
     fi
 
     # --- 4. Remove Mapping ---
     if [ "$action" == "remove" ]; then
+        local domain="${3:-}"
+        if [ $# -gt 3 ]; then
+            if [ "$4" == "--public" ]; then
+                gum style --foreground red "❌ Error: '--public' is only supported with 'cove mappings <site> add'."
+            else
+                gum style --foreground red "❌ Error: Unexpected argument '$4'."
+            fi
+            echo "Usage: cove mappings <site> [add|remove] [domain] [--public]"
+            exit 1
+        fi
         if [ -z "$domain" ]; then
             gum style --foreground red "❌ Error: Please specify a domain to remove."
             exit 1
@@ -94,12 +140,16 @@ cove_mappings() {
 
         if [ -f "$mappings_file" ]; then
             # Use grep to filter out the domain and write to a temp file
-            if grep -Fxq "$domain" "$mappings_file"; then
-                grep -Fxv "$domain" "$mappings_file" > "${mappings_file}.tmp"
+            if grep -Fixq -- "$domain" "$mappings_file"; then
+                grep -Fixv -- "$domain" "$mappings_file" > "${mappings_file}.tmp"
                 mv "${mappings_file}.tmp" "$mappings_file"
                 if [ -f "$public_file" ]; then
-                    grep -Fxv -- "$domain" "$public_file" > "${public_file}.tmp"
-                    mv "${public_file}.tmp" "$public_file"
+                    grep -Fixv -- "$domain" "$public_file" > "${public_file}.tmp"
+                    if [ -s "${public_file}.tmp" ]; then
+                        mv "${public_file}.tmp" "$public_file"
+                    else
+                        rm -f "${public_file}.tmp" "$public_file"
+                    fi
                 fi
                 echo "✅ Removed mapping: $domain"
                 

@@ -2904,7 +2904,7 @@ cove_required_hosts() {
                 if [ -n "$mapping" ] && [[ "$mapping" != \*.* ]]; then
                     # Public previews resolve through their real DNS provider.
                     # Keep the Caddy alias, but never shadow it with loopback.
-                    if [ -f "$site_path/public_mappings" ] && grep -Fxq -- "$mapping" "$site_path/public_mappings"; then
+                    if [ -f "$site_path/public_mappings" ] && grep -Fixq -- "$mapping" "$site_path/public_mappings"; then
                         continue
                     fi
                     # Checked again on the way to a root-written

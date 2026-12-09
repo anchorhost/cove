@@ -23,10 +23,13 @@ cove_wsl_hosts() {
                 site_hostname=$(basename "$site_path")
                 hostnames="$hostnames $site_hostname"
                 
-                # Also add any custom mappings
+                # Also add any custom mappings (skipping wildcards and --public ones)
                 if [ -f "$site_path/mappings" ]; then
                     while IFS= read -r mapping || [ -n "$mapping" ]; do
-                        if [ -n "$mapping" ]; then
+                        if [ -n "$mapping" ] && [[ "$mapping" != \*.* ]]; then
+                            if [ -f "$site_path/public_mappings" ] && grep -Fixq -- "$mapping" "$site_path/public_mappings"; then
+                                continue
+                            fi
                             hostnames="$hostnames $mapping"
                         fi
                     done < "$site_path/mappings"
